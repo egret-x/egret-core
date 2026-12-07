@@ -414,6 +414,10 @@ namespace eui {
             }
             scrollV.stop();
             scrollH.stop();
+            let viewport = values[Keys.viewport];
+            if (Scroller.scrollDisableLayout && viewport && 'setScrollEnd' in viewport) {
+                (<any>viewport).setScrollEnd();
+            }
             let verticalBar = this.verticalScrollBar;
             let horizontalBar = this.horizontalScrollBar;
             if (verticalBar && verticalBar.autoVisibility) {
@@ -811,13 +815,9 @@ namespace eui {
             let values = this.$Scroller;
             values[Keys.touchMoved] = false;
 
-            let viewport = values[Keys.viewport];
-            if (Scroller.scrollDisableLayout && viewport && 'setScrollEnd' in viewport) {
-                (<any>viewport).setScrollEnd();
-            }
-
             this.onRemoveListeners();
 
+            let viewport:IViewport = values[Keys.viewport];
             let uiValues = viewport.$UIComponent;
             if (values[Keys.touchScrollH].isStarted()) {
                 values[Keys.touchScrollH].finish(viewport.scrollH, viewport.contentWidth - uiValues[sys.UIKeys.width]);
@@ -838,13 +838,8 @@ namespace eui {
             this.removeEventListener(egret.TouchEvent.TOUCH_CANCEL, this.onTouchCancel, this);
             this.removeEventListener(egret.Event.REMOVED_FROM_STAGE, this.onRemoveListeners, this);
 
-
             let values = this.$Scroller;
             let viewport:IViewport = values[Keys.viewport];
-            if (Scroller.scrollDisableLayout && viewport && 'setScrollEnd' in viewport) {
-                (<any>viewport).setScrollEnd();
-            }
-
             let uiValues = viewport.$UIComponent;
             if (values[Keys.touchScrollH].isStarted()) {
                 values[Keys.touchScrollH].finish(viewport.scrollH, viewport.contentWidth - uiValues[sys.UIKeys.width]);
@@ -862,9 +857,13 @@ namespace eui {
         private horizontalUpdateHandler(scrollPos: number): void {
             const viewport = this.$Scroller[Keys.viewport] as any;
             if (viewport) {
-                viewport.scrollDirect(scrollPos, viewport.scrollV);
+                if (typeof viewport.scrollDirect === "function") {
+                    viewport.scrollDirect(scrollPos, viewport.scrollV);
+                } else {
+                    viewport.scrollH = scrollPos;
+                }
                 let hBar = this.horizontalScrollBar as HScrollBar;
-                if (hBar) hBar.syncThumb();
+                if (hBar && typeof hBar.syncThumb === "function") hBar.syncThumb();
             }
             this.dispatchEventWith(egret.Event.CHANGE);
         }
@@ -877,9 +876,13 @@ namespace eui {
         private verticalUpdateHandler(scrollPos: number): void {
             const viewport = this.$Scroller[Keys.viewport] as any;
             if (viewport) {
-                viewport.scrollDirect(viewport.scrollH, scrollPos);
+                if (typeof viewport.scrollDirect === "function") {
+                    viewport.scrollDirect(viewport.scrollH, scrollPos);
+                } else {
+                    viewport.scrollV = scrollPos;
+                }
                 let vBar = this.verticalScrollBar as VScrollBar;
-                if (vBar) vBar.syncThumb();
+                if (vBar && typeof vBar.syncThumb === "function") vBar.syncThumb();
             }
             this.dispatchEventWith(egret.Event.CHANGE);
         }
@@ -910,6 +913,10 @@ namespace eui {
          */
         private onChangeEnd():void {
             let values = this.$Scroller;
+            let viewport = values[Keys.viewport];
+            if (Scroller.scrollDisableLayout && viewport && 'setScrollEnd' in viewport) {
+                (<any>viewport).setScrollEnd();
+            }
             let horizontalBar = this.horizontalScrollBar;
             let verticalBar = this.verticalScrollBar;
             if (horizontalBar && horizontalBar.visible || verticalBar && verticalBar.visible) {

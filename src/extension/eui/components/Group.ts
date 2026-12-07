@@ -291,6 +291,9 @@ namespace eui {
          */
         public setScrollEnd():void {
             let values = this.$Group;
+            if (!values[Keys.isScrolling]) {
+                return;
+            }
             values[Keys.isScrolling] = false;
             if (this.$layout && values[Keys.scrollEnabled]) {
                 this.$layout.scrollPositionChanged();

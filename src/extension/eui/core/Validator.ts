@@ -30,6 +30,20 @@
 
 namespace eui.sys {
 
+    const MAX_VALIDATION_PASSES = 5;
+
+    function validatePropertiesClient(c: UIComponent): void {
+        c.validateProperties();
+    }
+
+    function validateSizeClient(c: UIComponent): void {
+        c.validateSize();
+    }
+
+    function validateDisplayListClient(c: UIComponent): void {
+        c.validateDisplayList();
+    }
+
     /**
      * @private
      * Single-array queue sorted by nestLevel on drain.
@@ -51,16 +65,32 @@ namespace eui.sys {
             if (this.count === 0) return;
             const n = this.count;
             const arr = this.items;
-            // insertion sort ascending by nestLevel (nearly sorted in practice)
-            for (let i = 1; i < n; i++) {
-                const cur = arr[i];
-                const level = cur.$nestLevel;
-                let j = i - 1;
-                while (j >= 0 && arr[j].$nestLevel > level) {
-                    arr[j + 1] = arr[j];
-                    j--;
+            if (n <= 32) {
+                // insertion sort ascending by nestLevel (fast for small/nearly-sorted queues)
+                for (let i = 1; i < n; i++) {
+                    const cur = arr[i];
+                    const level = cur.$nestLevel;
+                    let j = i - 1;
+                    while (j >= 0 && arr[j].$nestLevel > level) {
+                        arr[j + 1] = arr[j];
+                        j--;
+                    }
+                    arr[j + 1] = cur;
                 }
-                arr[j + 1] = cur;
+            } else {
+                // in-place shell sort ascending for larger batches (avoids O(n^2) cliff)
+                for (let gap = n >> 1; gap > 0; gap >>= 1) {
+                    for (let i = gap; i < n; i++) {
+                        const cur = arr[i];
+                        const level = cur.$nestLevel;
+                        let j = i;
+                        while (j >= gap && arr[j - gap].$nestLevel > level) {
+                            arr[j] = arr[j - gap];
+                            j -= gap;
+                        }
+                        arr[j] = cur;
+                    }
+                }
             }
             for (let i = 0; i < n; i++) {
                 const c = arr[i];
@@ -84,16 +114,32 @@ namespace eui.sys {
             if (this.count === 0) return;
             const n = this.count;
             const arr = this.items;
-            // insertion sort descending by nestLevel
-            for (let i = 1; i < n; i++) {
-                const cur = arr[i];
-                const level = cur.$nestLevel;
-                let j = i - 1;
-                while (j >= 0 && arr[j].$nestLevel < level) {
-                    arr[j + 1] = arr[j];
-                    j--;
+            if (n <= 32) {
+                // insertion sort descending by nestLevel
+                for (let i = 1; i < n; i++) {
+                    const cur = arr[i];
+                    const level = cur.$nestLevel;
+                    let j = i - 1;
+                    while (j >= 0 && arr[j].$nestLevel < level) {
+                        arr[j + 1] = arr[j];
+                        j--;
+                    }
+                    arr[j + 1] = cur;
                 }
-                arr[j + 1] = cur;
+            } else {
+                // in-place shell sort descending for larger batches
+                for (let gap = n >> 1; gap > 0; gap >>= 1) {
+                    for (let i = gap; i < n; i++) {
+                        const cur = arr[i];
+                        const level = cur.$nestLevel;
+                        let j = i;
+                        while (j >= gap && arr[j - gap].$nestLevel < level) {
+                            arr[j] = arr[j - gap];
+                            j -= gap;
+                        }
+                        arr[j] = cur;
+                    }
+                }
             }
             for (let i = 0; i < n; i++) {
                 const c = arr[i];
@@ -213,9 +259,17 @@ namespace eui.sys {
          * @private
          */
         private doPhasedInstantiation(): void {
-            this.propertiesQueue.drainAsc(c => c.validateProperties());
-            this.sizeQueue.drainDesc(c => c.validateSize());
-            this.displayListQueue.drainAsc(c => c.validateDisplayList());
+            let passes = 0;
+            while (passes < MAX_VALIDATION_PASSES && (
+                this.propertiesQueue.count > 0 ||
+                this.sizeQueue.count > 0 ||
+                this.displayListQueue.count > 0
+            )) {
+                passes++;
+                this.propertiesQueue.drainAsc(validatePropertiesClient);
+                this.sizeQueue.drainDesc(validateSizeClient);
+                this.displayListQueue.drainAsc(validateDisplayListClient);
+            }
 
             if (this.propertiesQueue.count === 0 &&
                 this.sizeQueue.count === 0 &&
