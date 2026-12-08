@@ -32,14 +32,14 @@ namespace egret.web {
     /**
      * @private
      * WebGPU顶点数组管理对象
-     * 顶点格式: (x: f32) + (y: f32) + (u: f32) + (v: f32) + (tintcolor: u32) = 5 * 4 bytes = 20 bytes
+     * 顶点格式: (x: f32) + (y: f32) + (u: f32) + (v: f32) + (tintcolor: u32) + (texIndex: f32) = 6 * 4 bytes = 24 bytes
      */
     export class WebGPUVertexArrayObject {
 
         /**
-         * 每个顶点的分量数（x, y, u, v, tintcolor）
+         * 每个顶点的分量数（x, y, u, v, tintcolor, texIndex）
          */
-        private readonly vertSize: number = 5;
+        private readonly vertSize: number = 6;
         private readonly vertByteSize: number = this.vertSize * 4;
 
         /**
@@ -139,7 +139,7 @@ namespace egret.web {
          */
         public cacheArrays(buffer: WebGPURenderBuffer, sourceX: number, sourceY: number, sourceWidth: number, sourceHeight: number,
             destX: number, destY: number, destWidth: number, destHeight: number, textureSourceWidth: number, textureSourceHeight: number,
-            meshUVs?: number[], meshVertices?: number[], meshIndices?: number[], rotated?: boolean): void {
+            meshUVs?: number[], meshVertices?: number[], meshIndices?: number[], rotated?: boolean, texIndex: number = 0): void {
 
             let alpha = buffer.globalAlpha;
             alpha = Math.min(alpha, 1.0);
@@ -190,7 +190,7 @@ namespace egret.web {
                 let i = 0, iD = 0, l = 0;
                 let u = 0, v = 0, x = 0, y = 0;
                 for (i = 0, l = meshUVs.length; i < l; i += 2) {
-                    iD = index + i * 5 / 2;
+                    iD = index + i * 3;
                     x = meshVertices[i];
                     y = meshVertices[i + 1];
                     u = meshUVs[i];
@@ -206,8 +206,9 @@ namespace egret.web {
                         vertices[iD + 2] = (sourceX + u * sourceWidth) / textureSourceWidth;
                         vertices[iD + 3] = (sourceY + v * sourceHeight) / textureSourceHeight;
                     }
-                    // alpha
+                    // alpha & texIndex
                     verticesUint32View[iD + 4] = alpha;
+                    vertices[iD + 5] = texIndex;
                 }
                 // 缓存索引数组
                 if (this.hasMesh) {
@@ -240,24 +241,28 @@ namespace egret.web {
                     vertices[index++] = sourceWidth + sourceX;
                     vertices[index++] = sourceY;
                     verticesUint32View[index++] = alpha;
+                    vertices[index++] = texIndex;
                     // 顶点1
                     vertices[index++] = a * w + tx;
                     vertices[index++] = b * w + ty;
                     vertices[index++] = sourceWidth + sourceX;
                     vertices[index++] = sourceHeight + sourceY;
                     verticesUint32View[index++] = alpha;
+                    vertices[index++] = texIndex;
                     // 顶点2
                     vertices[index++] = a * w + c * h + tx;
                     vertices[index++] = d * h + b * w + ty;
                     vertices[index++] = sourceX;
                     vertices[index++] = sourceHeight + sourceY;
                     verticesUint32View[index++] = alpha;
+                    vertices[index++] = texIndex;
                     // 顶点3
                     vertices[index++] = c * h + tx;
                     vertices[index++] = d * h + ty;
                     vertices[index++] = sourceX;
                     vertices[index++] = sourceY;
                     verticesUint32View[index++] = alpha;
+                    vertices[index++] = texIndex;
                 } else {
                     sourceWidth = sourceWidth / width;
                     sourceHeight = sourceHeight / height;
@@ -267,24 +272,28 @@ namespace egret.web {
                     vertices[index++] = sourceX;
                     vertices[index++] = sourceY;
                     verticesUint32View[index++] = alpha;
+                    vertices[index++] = texIndex;
                     // 顶点1
                     vertices[index++] = a * w + tx;
                     vertices[index++] = b * w + ty;
                     vertices[index++] = sourceWidth + sourceX;
                     vertices[index++] = sourceY;
                     verticesUint32View[index++] = alpha;
+                    vertices[index++] = texIndex;
                     // 顶点2
                     vertices[index++] = a * w + c * h + tx;
                     vertices[index++] = d * h + b * w + ty;
                     vertices[index++] = sourceWidth + sourceX;
                     vertices[index++] = sourceHeight + sourceY;
                     verticesUint32View[index++] = alpha;
+                    vertices[index++] = texIndex;
                     // 顶点3
                     vertices[index++] = c * h + tx;
                     vertices[index++] = d * h + ty;
                     vertices[index++] = sourceX;
                     vertices[index++] = sourceHeight + sourceY;
                     verticesUint32View[index++] = alpha;
+                    vertices[index++] = texIndex;
                 }
                 // 缓存索引数组
                 if (this.hasMesh) {

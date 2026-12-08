@@ -54,6 +54,8 @@ namespace egret.web {
         type: number;
         count: number;
         texture: GPUTexture;
+        textures: GPUTexture[];
+        textureCount: number;
         filter: Filter;
         value: string;
         buffer: WebGPURenderBuffer;
@@ -72,6 +74,8 @@ namespace egret.web {
      * 与WebGLDrawCmdManager功能一致：维护drawData数组，支持批次合并
      */
     export class WebGPUDrawCmdManager {
+
+        public static readonly MAX_BATCH_TEXTURES: number = 8;
 
         /**
          * 用于缓存绘制命令的数组
@@ -98,34 +102,59 @@ namespace egret.web {
         }
 
         /**
-         * 压入绘制texture指令
+         * 压入绘制texture指令（无滤镜且采样模式一致时支持最多8张纹理合批），返回本图元使用的纹理槽索引(0..7)
          */
-        public pushDrawTexture(texture: any, count: number = 2, filter?: any, textureWidth?: number, textureHeight?: number): void {
-            if (filter) {
-                // 有滤镜的情况下不合并绘制
+        public pushDrawTexture(texture: any, count: number = 2, filter?: any, textureWidth?: number, textureHeight?: number, smoothing: boolean = true): number {
+            if (filter || (texture && texture[etc_alpha_mask])) {
+                // 有滤镜或ETC Alpha Mask的情况下不合批
                 let data = this.drawData[this.drawDataLen] || <IGPUDrawData>{};
                 data.type = GPU_DRAWABLE_TYPE.TEXTURE;
                 data.texture = texture;
-                data.filter = filter;
+                data.textureCount = 1;
+                data.smoothing = smoothing;
+                data.filter = filter || null;
                 data.count = count;
                 data.textureWidth = textureWidth;
                 data.textureHeight = textureHeight;
                 this.drawData[this.drawDataLen] = data;
                 this.drawDataLen++;
-            } else {
-                if (this.drawDataLen == 0 ||
-                    this.drawData[this.drawDataLen - 1].type != GPU_DRAWABLE_TYPE.TEXTURE ||
-                    texture != this.drawData[this.drawDataLen - 1].texture ||
-                    this.drawData[this.drawDataLen - 1].filter) {
-                    let data = this.drawData[this.drawDataLen] || <IGPUDrawData>{};
-                    data.type = GPU_DRAWABLE_TYPE.TEXTURE;
-                    data.texture = texture;
-                    data.count = 0;
-                    this.drawData[this.drawDataLen] = data;
-                    this.drawDataLen++;
-                }
-                this.drawData[this.drawDataLen - 1].count += count;
+                return 0;
             }
+
+            if (this.drawDataLen > 0) {
+                let last = this.drawData[this.drawDataLen - 1];
+                if (last.type == GPU_DRAWABLE_TYPE.TEXTURE && !last.filter && last.smoothing === smoothing) {
+                    let textures = last.textures;
+                    let texCount = last.textureCount;
+                    for (let i = 0; i < texCount; i++) {
+                        if (textures[i] === texture) {
+                            last.count += count;
+                            return i;
+                        }
+                    }
+                    if (texCount < WebGPUDrawCmdManager.MAX_BATCH_TEXTURES) {
+                        textures[texCount] = texture;
+                        last.textureCount = texCount + 1;
+                        last.count += count;
+                        return texCount;
+                    }
+                }
+            }
+
+            let data = this.drawData[this.drawDataLen] || <IGPUDrawData>{};
+            if (!data.textures) {
+                data.textures = new Array(WebGPUDrawCmdManager.MAX_BATCH_TEXTURES);
+            }
+            data.type = GPU_DRAWABLE_TYPE.TEXTURE;
+            data.texture = texture;
+            data.textures[0] = texture;
+            data.textureCount = 1;
+            data.smoothing = smoothing;
+            data.filter = null;
+            data.count = count;
+            this.drawData[this.drawDataLen] = data;
+            this.drawDataLen++;
+            return 0;
         }
 
         /**
@@ -280,6 +309,12 @@ namespace egret.web {
                 data.type = 0;
                 data.count = 0;
                 data.texture = null;
+                if (data.textures) {
+                    for (let t = 0; t < data.textureCount; t++) {
+                        data.textures[t] = null;
+                    }
+                }
+                data.textureCount = 0;
                 data.filter = null;
                 data.value = "";
                 data.buffer = null;

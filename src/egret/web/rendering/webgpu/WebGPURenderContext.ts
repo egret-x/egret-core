@@ -149,10 +149,26 @@ namespace egret.web {
                     throw new Error('No appropriate WebGPU adapter found');
                 }
 
-                this.device = await adapter.requestDevice();
+                const requiredFeatures: string[] = [];
+                if (adapter.features) {
+                    if (adapter.features.has('texture-compression-astc')) {
+                        requiredFeatures.push('texture-compression-astc');
+                    }
+                    if (adapter.features.has('texture-compression-etc2')) {
+                        requiredFeatures.push('texture-compression-etc2');
+                    }
+                }
+                this.device = await adapter.requestDevice(requiredFeatures.length > 0 ? { requiredFeatures: requiredFeatures as any } : undefined);
                 if (!this.device) {
                     throw new Error('Failed to create WebGPU device');
                 }
+
+                // 按设备实际支持的压缩纹理特性同步Capabilities（WebGPU原生支持ASTC与ETC2/ETC1，不支持PVRTC）
+                egret.Capabilities._supportedCompressedTexture = {
+                    pvrtc: false,
+                    astc: !!(this.device.features && this.device.features.has('texture-compression-astc')),
+                    etc1: !!(this.device.features && this.device.features.has('texture-compression-etc2'))
+                };
 
                 // 设备代数递增并清理上一代device绑定的缓存
                 this.deviceEpoch++;
@@ -229,7 +245,7 @@ namespace egret.web {
         // ===================== GPU 缓冲创建 =====================
 
         private createGPUBuffers(): void {
-            const maxVertBytes = 2048 * 4 * 5 * 4; // maxQuads * 4verts * 5floats * 4bytes
+            const maxVertBytes = 2048 * 4 * 6 * 4; // maxQuads * 4verts * 6floats * 4bytes
             this.vertexGPUBuffer = this.device.createBuffer({
                 size: maxVertBytes,
                 usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
@@ -262,6 +278,12 @@ namespace egret.web {
             });
             this.shaderModuleCache['texture_frag'] = this.device.createShaderModule({
             code: WGShaderLib.texture_frag
+            });
+            this.shaderModuleCache['batch_vert'] = this.device.createShaderModule({
+            code: WGShaderLib.batch_vert
+            });
+            this.shaderModuleCache['texture_batch_frag'] = this.device.createShaderModule({
+            code: WGShaderLib.texture_batch_frag
             });
             this.shaderModuleCache['primitive_frag'] = this.device.createShaderModule({
             code: WGShaderLib.primitive_frag
@@ -334,8 +356,27 @@ namespace egret.web {
                 ]
             });
 
+            // group(0) 8纹理合批管线布局：动态偏移uniform + 1 sampler + 8 textures
+            this.bindGroupLayoutCache['texture_batch'] = this.device.createBindGroupLayout({
+                entries: [
+                    { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' as const, hasDynamicOffset: true } },
+                    { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' as const } },
+                    { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' as const } },
+                    { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' as const } },
+                    { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' as const } },
+                    { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' as const } },
+                    { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' as const } },
+                    { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' as const } },
+                    { binding: 8, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' as const } },
+                    { binding: 9, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' as const } },
+                ]
+            });
+
             this.pipelineLayoutCache['texture'] = this.device.createPipelineLayout({
                 bindGroupLayouts: [this.bindGroupLayoutCache['texture']]
+            });
+            this.pipelineLayoutCache['texture_batch'] = this.device.createPipelineLayout({
+                bindGroupLayouts: [this.bindGroupLayoutCache['texture_batch']]
             });
             this.pipelineLayoutCache['primitive'] = this.device.createPipelineLayout({
                 bindGroupLayouts: [this.bindGroupLayoutCache['primitive']]
@@ -357,11 +398,12 @@ namespace egret.web {
         // ===================== 顶点缓冲布局 =====================
 
         private readonly vertexBufferLayout: GPUVertexBufferLayout = {
-            arrayStride: 20, // 5 * 4bytes
+            arrayStride: 24, // 6 * 4bytes
             attributes: [
                 { shaderLocation: 0, offset: 0, format: 'float32x2' as const },   // position
                 { shaderLocation: 1, offset: 8, format: 'float32x2' as const },   // uv
                 { shaderLocation: 2, offset: 16, format: 'unorm8x4' as const },   // color (RGBA packed)
+                { shaderLocation: 3, offset: 20, format: 'float32' as const },    // texIndex (0..7)
             ]
         };
 
@@ -460,6 +502,45 @@ namespace egret.web {
                     },
                     fragment: {
                         module: this.shaderModuleCache['primitive_frag'],
+                        entryPoint: 'main',
+                        targets: [{ format: this.preferredFormat, blend: blendState }],
+                    },
+                    primitive: { topology: 'triangle-list', cullMode: 'none' },
+                    depthStencil: {
+                        format: 'depth24plus-stencil8',
+                        depthWriteEnabled: false,
+                        depthCompare: 'always',
+                        stencilFront: { compare: 'equal', failOp: 'keep', depthFailOp: 'keep', passOp: 'keep' },
+                        stencilBack: { compare: 'equal', failOp: 'keep', depthFailOp: 'keep', passOp: 'keep' },
+                    },
+                });
+
+                // 8纹理合批管线（无stencil）
+                this.pipelineCache['texture_batch_' + blendName] = this.device.createRenderPipeline({
+                    layout: this.pipelineLayoutCache['texture_batch'],
+                    vertex: {
+                        module: this.shaderModuleCache['batch_vert'],
+                        entryPoint: 'main',
+                        buffers: [this.vertexBufferLayout],
+                    },
+                    fragment: {
+                        module: this.shaderModuleCache['texture_batch_frag'],
+                        entryPoint: 'main',
+                        targets: [{ format: this.preferredFormat, blend: blendState }],
+                    },
+                    primitive: { topology: 'triangle-list', cullMode: 'none' },
+                });
+
+                // 8纹理合批管线（带stencil）
+                this.pipelineCache['texture_batch_stencil_' + blendName] = this.device.createRenderPipeline({
+                    layout: this.pipelineLayoutCache['texture_batch'],
+                    vertex: {
+                        module: this.shaderModuleCache['batch_vert'],
+                        entryPoint: 'main',
+                        buffers: [this.vertexBufferLayout],
+                    },
+                    fragment: {
+                        module: this.shaderModuleCache['texture_batch_frag'],
                         entryPoint: 'main',
                         targets: [{ format: this.preferredFormat, blend: blendState }],
                     },
@@ -655,15 +736,80 @@ namespace egret.web {
             return this.pipelineCache[key] || this.pipelineCache[useStencil ? 'texture_stencil_source-over' : 'texture_source-over'];
         }
 
+        public getTextureBatchPipeline(blendMode: string, useStencil: boolean = false): GPURenderPipeline {
+            let key = useStencil ? 'texture_batch_stencil_' + blendMode : 'texture_batch_' + blendMode;
+            return this.pipelineCache[key] || this.pipelineCache[useStencil ? 'texture_batch_stencil_source-over' : 'texture_batch_source-over'];
+        }
+
         public getPrimitivePipeline(blendMode: string, useStencil: boolean = false): GPURenderPipeline {
             let key = useStencil ? 'primitive_stencil_' + blendMode : 'primitive_' + blendMode;
             return this.pipelineCache[key] || this.pipelineCache[useStencil ? 'primitive_stencil_source-over' : 'primitive_source-over'];
         }
 
         /**
-         * 根据filter类型获取对应的pipeline
+         * 判断 CustomFilter 是否提供了有效的 WGSL 片段着色器
+         */
+        private getCustomWGSLFragment(filter: Filter): string {
+            if (!filter || filter.type !== "custom") return null;
+            const cf = filter as CustomFilter;
+            if (cf.$wgslFragmentSrc) return cf.$wgslFragmentSrc;
+            if (cf.$fragmentSrc && cf.$fragmentSrc.indexOf('@fragment') !== -1) return cf.$fragmentSrc;
+            return null;
+        }
+
+        /**
+         * 根据filter类型获取对应的pipeline（支持内置滤镜及配置了WGSL的CustomFilter）
          */
          public getFilterPipeline(filter: Filter, useStencil: boolean = false, blendMode: string = "source-over"): GPURenderPipeline {
+             const validBlend = WebGPURenderContext.blendModesForGPU[blendMode] ? blendMode : "source-over";
+
+             if (filter.type === "custom") {
+                 const fragCode = this.getCustomWGSLFragment(filter);
+                 if (!fragCode || !this.device) {
+                     return this.getTexturePipeline(validBlend, useStencil);
+                 }
+                 const cf = filter as CustomFilter;
+                 const shaderKey = cf.$shaderKey || 'custom_default';
+                 const pipeKey = 'filter_custom_' + shaderKey + '_' + validBlend + (useStencil ? '_stencil' : '');
+                 let pipeline = this.pipelineCache[pipeKey];
+                 if (!pipeline) {
+                     const vertCode = cf.$wgslVertexSrc || (cf.$vertexSrc && cf.$vertexSrc.indexOf('@vertex') !== -1 ? cf.$vertexSrc : null);
+                     let vertModule = this.shaderModuleCache['default_vert'];
+                     if (vertCode) {
+                         const vKey = 'custom_v_' + shaderKey;
+                         vertModule = this.shaderModuleCache[vKey] || (this.shaderModuleCache[vKey] = this.device.createShaderModule({ code: vertCode }));
+                     }
+                     const fKey = 'custom_f_' + shaderKey;
+                     const fragModule = this.shaderModuleCache[fKey] || (this.shaderModuleCache[fKey] = this.device.createShaderModule({ code: fragCode }));
+                     const desc: GPURenderPipelineDescriptor = {
+                         layout: this.pipelineLayoutCache['filter'],
+                         vertex: {
+                             module: vertModule,
+                             entryPoint: 'main',
+                             buffers: [this.vertexBufferLayout],
+                         },
+                         fragment: {
+                             module: fragModule,
+                             entryPoint: 'main',
+                             targets: [{ format: this.preferredFormat, blend: WebGPURenderContext.blendModesForGPU[validBlend] }],
+                         },
+                         primitive: { topology: 'triangle-list', cullMode: 'none' },
+                     };
+                     if (useStencil) {
+                         desc.depthStencil = {
+                             format: 'depth24plus-stencil8',
+                             depthWriteEnabled: false,
+                             depthCompare: 'always',
+                             stencilFront: { compare: 'equal', failOp: 'keep', depthFailOp: 'keep', passOp: 'keep' },
+                             stencilBack: { compare: 'equal', failOp: 'keep', depthFailOp: 'keep', passOp: 'keep' },
+                         };
+                     }
+                     pipeline = this.device.createRenderPipeline(desc);
+                     this.pipelineCache[pipeKey] = pipeline;
+                 }
+                 return pipeline;
+             }
+
              let shaderName: string;
              if (filter.type === "colorTransform") {
                  shaderName = 'colorTransform_frag';
@@ -672,10 +818,8 @@ namespace egret.web {
              } else if (filter.type === "glow") {
                  shaderName = 'glow_frag';
              } else {
-                 // custom or unknown: fall back to texture pipeline
-                 return this.getTexturePipeline(blendMode, useStencil);
+                 return this.getTexturePipeline(validBlend, useStencil);
              }
-             const validBlend = WebGPURenderContext.blendModesForGPU[blendMode] ? blendMode : "source-over";
              const key = validBlend === "source-over"
                  ? ('filter_' + shaderName + (useStencil ? '_stencil' : ''))
                  : ('filter_' + shaderName + '_' + validBlend + (useStencil ? '_stencil' : ''));
@@ -780,8 +924,48 @@ namespace egret.web {
                 return data;
             } else if (filter.type === "glow") {
                 return this.buildGlowUniformData(filter, textureWidth, textureHeight, filterScale);
+            } else if (filter.type === "custom") {
+                return this.buildCustomUniformData(filter as CustomFilter, textureWidth, textureHeight);
             }
             return null;
+        }
+
+        /**
+         * 打包 CustomFilter 的 uniform 数据（16字节对齐，供 group(1) binding(0) 读取）
+         */
+        private buildCustomUniformData(filter: CustomFilter, textureWidth: number, textureHeight: number): Float32Array {
+            const uniforms = filter.$uniforms || {};
+            const keys = filter.$wgslUniformLayout || Object.keys(uniforms);
+            const values: number[] = [];
+            for (let i = 0; i < keys.length; i++) {
+                const k = keys[i];
+                if (k.charAt(0) === '$') continue;
+                if (k === 'uTextureSize') {
+                    values.push(textureWidth, textureHeight);
+                    continue;
+                }
+                const v = uniforms[k];
+                if (typeof v === 'number') {
+                    values.push(v);
+                } else if (Array.isArray(v) || ArrayBuffer.isView(v)) {
+                    const arr = v as ArrayLike<number>;
+                    for (let j = 0; j < arr.length; j++) {
+                        values.push(arr[j]);
+                    }
+                } else if (v && typeof v === 'object') {
+                    if (v.x !== undefined) values.push(v.x);
+                    if (v.y !== undefined) values.push(v.y);
+                    if (v.z !== undefined) values.push(v.z);
+                    if (v.w !== undefined) values.push(v.w);
+                }
+            }
+            // 对齐到至少4个float（16字节）且为4的倍数
+            const floatCount = Math.max(4, Math.ceil(values.length / 4) * 4);
+            const data = new Float32Array(floatCount);
+            for (let i = 0; i < values.length; i++) {
+                data[i] = values[i];
+            }
+            return data;
         }
 
         private buildGlowUniformData(filter: Filter, textureWidth: number, textureHeight: number, filterScale: number): Float32Array {
@@ -972,7 +1156,7 @@ namespace egret.web {
                 gpuTexture = image["texture"] || image.source["texture"];
             } else if (image["gpuTexture"] && image["gpuTexture"]["_deviceEpoch"] === this.deviceEpoch) {
                 gpuTexture = image["gpuTexture"];
-            } else if (!image.source) {
+            } else if (!image.source && !image.hasCompressed2d()) {
                 return;
             } else {
                 gpuTexture = this.getGPUTexture(image);
@@ -1005,7 +1189,7 @@ namespace egret.web {
                 gpuTexture = image["texture"] || image.source["texture"];
             } else if (image["gpuTexture"] && image["gpuTexture"]["_deviceEpoch"] === this.deviceEpoch) {
                 gpuTexture = image["gpuTexture"];
-            } else if (!image.source) {
+            } else if (!image.source && !image.hasCompressed2d()) {
                 return;
             } else {
                 gpuTexture = this.getGPUTexture(image);
@@ -1046,11 +1230,12 @@ namespace egret.web {
             }
 
             let count = meshIndices ? meshIndices.length / 3 : 2;
-            this.drawCmdManager.pushDrawTexture(texture, count, this.$filter, textureWidth, textureHeight);
+            let useLinear = smoothing !== undefined ? smoothing : (texture["smoothing"] !== false);
+            let texIndex = this.drawCmdManager.pushDrawTexture(texture, count, this.$filter, textureWidth, textureHeight, useLinear);
             buffer.currentTexture = texture;
             this.vao.cacheArrays(buffer, sourceX, sourceY, sourceWidth, sourceHeight,
                 destX, destY, destWidth, destHeight, textureWidth, textureHeight,
-                meshUVs, meshVertices, meshIndices, rotated);
+                meshUVs, meshVertices, meshIndices, rotated, texIndex);
         }
 
         public drawRect(x: number, y: number, width: number, height: number): void {
@@ -1253,6 +1438,67 @@ namespace egret.web {
             return texture;
         }
 
+        /**
+         * 将 GL 压缩纹理内部格式映射为 WebGPU GPUTextureFormat 与块尺寸
+         */
+        private mapGLCompressedFormatToWebGPU(glInternalFormat: number): { format: GPUTextureFormat, feature: string, blockWidth: number, blockHeight: number, bytesPerBlock: number } {
+            switch (glInternalFormat) {
+                case 0x8D64: // COMPRESSED_RGB_ETC1_WEBGL (ETC2硬件向下兼容ETC1)
+                case 0x9274: // COMPRESSED_RGB8_ETC2
+                    return { format: 'etc2-rgb8unorm' as GPUTextureFormat, feature: 'texture-compression-etc2', blockWidth: 4, blockHeight: 4, bytesPerBlock: 8 };
+                case 0x9278: // COMPRESSED_RGBA8_ETC2_EAC
+                    return { format: 'etc2-rgba8unorm' as GPUTextureFormat, feature: 'texture-compression-etc2', blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 };
+                case 0x93B0: return { format: 'astc-4x4-unorm' as GPUTextureFormat, feature: 'texture-compression-astc', blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 };
+                case 0x93B1: return { format: 'astc-5x4-unorm' as GPUTextureFormat, feature: 'texture-compression-astc', blockWidth: 5, blockHeight: 4, bytesPerBlock: 16 };
+                case 0x93B2: return { format: 'astc-5x5-unorm' as GPUTextureFormat, feature: 'texture-compression-astc', blockWidth: 5, blockHeight: 5, bytesPerBlock: 16 };
+                case 0x93B3: return { format: 'astc-6x5-unorm' as GPUTextureFormat, feature: 'texture-compression-astc', blockWidth: 6, blockHeight: 5, bytesPerBlock: 16 };
+                case 0x93B4: return { format: 'astc-6x6-unorm' as GPUTextureFormat, feature: 'texture-compression-astc', blockWidth: 6, blockHeight: 6, bytesPerBlock: 16 };
+                case 0x93B5: return { format: 'astc-8x5-unorm' as GPUTextureFormat, feature: 'texture-compression-astc', blockWidth: 8, blockHeight: 5, bytesPerBlock: 16 };
+                case 0x93B6: return { format: 'astc-8x6-unorm' as GPUTextureFormat, feature: 'texture-compression-astc', blockWidth: 8, blockHeight: 6, bytesPerBlock: 16 };
+                case 0x93B7: return { format: 'astc-8x8-unorm' as GPUTextureFormat, feature: 'texture-compression-astc', blockWidth: 8, blockHeight: 8, bytesPerBlock: 16 };
+                case 0x93B8: return { format: 'astc-10x5-unorm' as GPUTextureFormat, feature: 'texture-compression-astc', blockWidth: 10, blockHeight: 5, bytesPerBlock: 16 };
+                case 0x93B9: return { format: 'astc-10x6-unorm' as GPUTextureFormat, feature: 'texture-compression-astc', blockWidth: 10, blockHeight: 6, bytesPerBlock: 16 };
+                case 0x93BA: return { format: 'astc-10x8-unorm' as GPUTextureFormat, feature: 'texture-compression-astc', blockWidth: 10, blockHeight: 8, bytesPerBlock: 16 };
+                case 0x93BB: return { format: 'astc-10x10-unorm' as GPUTextureFormat, feature: 'texture-compression-astc', blockWidth: 10, blockHeight: 10, bytesPerBlock: 16 };
+                case 0x93BC: return { format: 'astc-12x10-unorm' as GPUTextureFormat, feature: 'texture-compression-astc', blockWidth: 12, blockHeight: 10, bytesPerBlock: 16 };
+                case 0x93BD: return { format: 'astc-12x12-unorm' as GPUTextureFormat, feature: 'texture-compression-astc', blockWidth: 12, blockHeight: 12, bytesPerBlock: 16 };
+                default: return null;
+            }
+        }
+
+        /**
+         * 创建并上传 WebGPU 硬件压缩纹理（ASTC / ETC2 / ETC1）
+         */
+        private createCompressedTexture(data: Uint8Array, width: number, height: number, glInternalFormat: number): GPUTexture {
+            if (!this.device || !data || width <= 0 || height <= 0) return this.defaultEmptyTexture;
+            const info = this.mapGLCompressedFormatToWebGPU(glInternalFormat);
+            if (!info || !this.device.features || !this.device.features.has(info.feature as any)) {
+                return this.defaultEmptyTexture;
+            }
+            const blocksWide = Math.ceil(width / info.blockWidth);
+            const blocksHigh = Math.ceil(height / info.blockHeight);
+            const alignedWidth = blocksWide * info.blockWidth;
+            const alignedHeight = blocksHigh * info.blockHeight;
+            const bytesPerRow = blocksWide * info.bytesPerBlock;
+
+            const texture = this.device.createTexture({
+                size: { width: alignedWidth, height: alignedHeight },
+                format: info.format,
+                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+            });
+            texture[is_compressed_texture] = true;
+            texture[UNPACK_PREMULTIPLY_ALPHA_WEBGL] = true;
+            texture["_deviceEpoch"] = this.deviceEpoch;
+
+            this.device.queue.writeTexture(
+                { texture: texture },
+                data,
+                { offset: 0, bytesPerRow: bytesPerRow, rowsPerImage: blocksHigh },
+                { width: alignedWidth, height: alignedHeight }
+            );
+            return texture;
+        }
+
         public getGPUTexture(bitmapData: BitmapData): GPUTexture {
             if (!bitmapData) return null;
 
@@ -1262,12 +1508,28 @@ namespace egret.web {
             if (!bitmapData["gpuTexture"]) {
                 if (bitmapData.format == "image" && !bitmapData.hasCompressed2d()) {
                     bitmapData["gpuTexture"] = this.createTexture(bitmapData);
+                } else if (bitmapData.hasCompressed2d()) {
+                    const compressedData = bitmapData.getCompressed2dTextureData();
+                    bitmapData["gpuTexture"] = this.createCompressedTexture(
+                        compressedData.byteArray,
+                        compressedData.width,
+                        compressedData.height,
+                        compressedData.glInternalFormat
+                    );
+                    const etcAlphaMask = bitmapData.etcAlphaMask;
+                    if (etcAlphaMask && bitmapData["gpuTexture"]) {
+                        const maskTexture = this.getGPUTexture(etcAlphaMask);
+                        if (maskTexture) {
+                            bitmapData["gpuTexture"][etc_alpha_mask] = maskTexture;
+                        }
+                    }
                 }
                 if (bitmapData.$deleteSource && bitmapData["gpuTexture"]) {
                     if (bitmapData.source) {
                         bitmapData.source.src = '';
                         bitmapData.source = null;
                     }
+                    bitmapData.clearCompressedTextureData();
                 }
                 if (bitmapData["gpuTexture"]) {
                     bitmapData["gpuTexture"]["smoothing"] = true;
@@ -1580,46 +1842,124 @@ namespace egret.web {
                     }
                     case GPU_DRAWABLE_TYPE.TEXTURE: {
                         let indexCount = data.count * 3;
-                        if (!renderPassEncoder || !data.texture ||
-                            (data.texture["_deviceEpoch"] !== undefined && data.texture["_deviceEpoch"] !== this.deviceEpoch)) {
+                        if (!renderPassEncoder || !data.texture) {
                             offset += indexCount;
                             break;
                         }
 
                         let filter = data.filter;
                         let stencil = currentRenderPassHasDepthStencil;
-                        let textureBindGroup = this.getTextureBindGroup(data.texture, data.texture["smoothing"] !== false);
                         this._dynamicOffsetScratch[0] = currentProjectionOffset;
 
-                        if (filter && (filter.type === "colorTransform" || filter.type === "blurX" ||
-                            filter.type === "blurY" || filter.type === "glow")) {
-                            // 使用filter-specific pipeline（支持当前blendMode）
-                            let pipeline = this.getFilterPipeline(filter, stencil, this.currentBlendMode);
-                            if (!pipeline) {
-                                console.warn('getFilterPipeline returned null for filter type:', filter.type, 'stencil:', stencil);
-                                offset += indexCount;
-                                break;
-                            }
+                        if (!filter && data.textureCount > 1 && data.textures) {
+                            // 8纹理合批管线
+                            let pipeline = this.getTextureBatchPipeline(this.currentBlendMode, stencil);
                             renderPassEncoder.setPipeline(pipeline);
-                            renderPassEncoder.setBindGroup(0, textureBindGroup, this._dynamicOffsetScratch);
 
-                            // group(1): filter uniform bind group
-                            let filterBindGroup = this.createFilterBindGroup(filter, data.textureWidth || 1, data.textureHeight || 1);
-                            if (filterBindGroup) {
-                                renderPassEncoder.setBindGroup(1, filterBindGroup);
-                            }
+                            let sampler = data.smoothing === false ? this.samplerCache['nearest'] : this.samplerCache['linear'];
+                            let textures = data.textures;
+                            let texCount = data.textureCount;
+                            let fallbackView = this.defaultEmptyTextureView;
+                            let v0 = (0 < texCount && textures[0] && (textures[0]["_deviceEpoch"] === undefined || textures[0]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[0]) : fallbackView;
+                            let v1 = (1 < texCount && textures[1] && (textures[1]["_deviceEpoch"] === undefined || textures[1]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[1]) : fallbackView;
+                            let v2 = (2 < texCount && textures[2] && (textures[2]["_deviceEpoch"] === undefined || textures[2]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[2]) : fallbackView;
+                            let v3 = (3 < texCount && textures[3] && (textures[3]["_deviceEpoch"] === undefined || textures[3]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[3]) : fallbackView;
+                            let v4 = (4 < texCount && textures[4] && (textures[4]["_deviceEpoch"] === undefined || textures[4]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[4]) : fallbackView;
+                            let v5 = (5 < texCount && textures[5] && (textures[5]["_deviceEpoch"] === undefined || textures[5]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[5]) : fallbackView;
+                            let v6 = (6 < texCount && textures[6] && (textures[6]["_deviceEpoch"] === undefined || textures[6]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[6]) : fallbackView;
+                            let v7 = (7 < texCount && textures[7] && (textures[7]["_deviceEpoch"] === undefined || textures[7]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[7]) : fallbackView;
+
+                            let batchBindGroup = this.device.createBindGroup({
+                                layout: this.bindGroupLayoutCache['texture_batch'],
+                                entries: [
+                                    { binding: 0, resource: { buffer: this.uniformBuffer, offset: 0, size: 16 } },
+                                    { binding: 1, resource: sampler },
+                                    { binding: 2, resource: v0 },
+                                    { binding: 3, resource: v1 },
+                                    { binding: 4, resource: v2 },
+                                    { binding: 5, resource: v3 },
+                                    { binding: 6, resource: v4 },
+                                    { binding: 7, resource: v5 },
+                                    { binding: 8, resource: v6 },
+                                    { binding: 9, resource: v7 },
+                                ]
+                            });
+                            renderPassEncoder.setBindGroup(0, batchBindGroup, this._dynamicOffsetScratch);
 
                             if (stencil) {
                                 renderPassEncoder.setStencilReference(this.activatedBuffer.stencilHandleCount);
                             }
                         } else {
-                            // 标准纹理管线
-                            let pipeline = this.getTexturePipeline(this.currentBlendMode, stencil);
-                            renderPassEncoder.setPipeline(pipeline);
-                            renderPassEncoder.setBindGroup(0, textureBindGroup, this._dynamicOffsetScratch);
+                            if (data.texture["_deviceEpoch"] !== undefined && data.texture["_deviceEpoch"] !== this.deviceEpoch) {
+                                offset += indexCount;
+                                break;
+                            }
+                            const alphaMaskTex: GPUTexture = data.texture[etc_alpha_mask];
+                            const isEtcAlpha = !!(alphaMaskTex && (alphaMaskTex["_deviceEpoch"] === undefined || alphaMaskTex["_deviceEpoch"] === this.deviceEpoch));
 
-                            if (stencil) {
-                                renderPassEncoder.setStencilReference(this.activatedBuffer.stencilHandleCount);
+                            if (isEtcAlpha) {
+                                const sampler = data.smoothing === false ? this.samplerCache['nearest'] : this.samplerCache['linear'];
+                                const etcBindGroup = this.device.createBindGroup({
+                                    layout: this.bindGroupLayoutCache['texture_etc_alpha'],
+                                    entries: [
+                                        { binding: 0, resource: { buffer: this.uniformBuffer, offset: 0, size: 16 } },
+                                        { binding: 1, resource: sampler },
+                                        { binding: 2, resource: this.getTextureView(data.texture) },
+                                        { binding: 3, resource: sampler },
+                                        { binding: 4, resource: this.getTextureView(alphaMaskTex) },
+                                    ]
+                                });
+                                if (filter && filter.type === "colorTransform") {
+                                    const pipeKey = stencil ? 'filter_colorTransform_etc_alpha_stencil' : 'filter_colorTransform_etc_alpha';
+                                    renderPassEncoder.setPipeline(this.pipelineCache[pipeKey]);
+                                    renderPassEncoder.setBindGroup(0, etcBindGroup, this._dynamicOffsetScratch);
+                                    const filterBindGroup = this.createFilterBindGroup(filter, data.textureWidth || 1, data.textureHeight || 1);
+                                    if (filterBindGroup) {
+                                        renderPassEncoder.setBindGroup(1, filterBindGroup);
+                                    }
+                                } else {
+                                    const pipeKey = stencil ? 'texture_etc_alpha_source-over_stencil' : 'texture_etc_alpha_source-over';
+                                    renderPassEncoder.setPipeline(this.pipelineCache[pipeKey]);
+                                    renderPassEncoder.setBindGroup(0, etcBindGroup, this._dynamicOffsetScratch);
+                                }
+                                if (stencil) {
+                                    renderPassEncoder.setStencilReference(this.activatedBuffer.stencilHandleCount);
+                                }
+                            } else {
+                                let textureBindGroup = this.getTextureBindGroup(data.texture, data.smoothing !== false);
+
+                                if (filter && (filter.type === "colorTransform" || filter.type === "blurX" ||
+                                    filter.type === "blurY" || filter.type === "glow" ||
+                                    (filter.type === "custom" && this.getCustomWGSLFragment(filter)))) {
+                                    // 使用filter-specific pipeline（支持内置滤镜及CustomFilter WGSL）
+                                    let pipeline = this.getFilterPipeline(filter, stencil, this.currentBlendMode);
+                                    if (!pipeline) {
+                                        console.warn('getFilterPipeline returned null for filter type:', filter.type, 'stencil:', stencil);
+                                        offset += indexCount;
+                                        break;
+                                    }
+                                    renderPassEncoder.setPipeline(pipeline);
+                                    renderPassEncoder.setBindGroup(0, textureBindGroup, this._dynamicOffsetScratch);
+
+                                    // group(1): filter uniform bind group
+                                    let filterBindGroup = this.createFilterBindGroup(filter, data.textureWidth || 1, data.textureHeight || 1);
+                                    if (filterBindGroup) {
+                                        renderPassEncoder.setBindGroup(1, filterBindGroup);
+                                    }
+
+                                    if (stencil) {
+                                        renderPassEncoder.setStencilReference(this.activatedBuffer.stencilHandleCount);
+                                    }
+                                } else {
+                                    // 标准单纹理管线（复用跨帧BindGroup缓存）
+                                    let pipeline = this.getTexturePipeline(this.currentBlendMode, stencil);
+                                    renderPassEncoder.setPipeline(pipeline);
+                                    renderPassEncoder.setBindGroup(0, textureBindGroup, this._dynamicOffsetScratch);
+
+                                    if (stencil) {
+                                        renderPassEncoder.setStencilReference(this.activatedBuffer.stencilHandleCount);
+                                    }
+                                }
                             }
                         }
 

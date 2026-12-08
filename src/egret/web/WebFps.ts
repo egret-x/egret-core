@@ -45,6 +45,8 @@ namespace egret.web {
             if (showFPS || showLog) {
                 if (egret.Capabilities.renderMode == 'canvas') {
                     this.renderMode = "Canvas";
+                } else if (egret.Capabilities.renderMode == 'webgpu') {
+                    this.renderMode = "WebGPU";
                 } else {
                     this.renderMode = "WebGL";
                 }

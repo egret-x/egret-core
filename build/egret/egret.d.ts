@@ -7532,6 +7532,18 @@ declare namespace egret {
         /**
          * @private
          */
+        $wgslVertexSrc: string;
+        /**
+         * @private
+         */
+        $wgslFragmentSrc: string;
+        /**
+         * @private
+         */
+        $wgslUniformLayout: string[];
+        /**
+         * @private
+         */
         $shaderKey: string;
         /**
          * @private
@@ -7586,6 +7598,13 @@ declare namespace egret {
          * @language zh_CN
          */
         constructor(vertexSrc: string, fragmentSrc: string, uniforms?: any);
+        /**
+         * 为 WebGPU 渲染模式配置 WGSL 着色器与可选的 uniform 布局顺序（兼容保留 WebGL GLSL）
+         * @param fragmentSrc WGSL 片段着色器源码
+         * @param vertexSrc 可选 WGSL 顶点着色器源码（留空则复用引擎默认顶点着色器）
+         * @param uniformLayout 可选 uniform 键名顺序数组（如 ['time', 'uTextureSize']）
+         */
+        setWGSL(fragmentSrc: string, vertexSrc?: string, uniformLayout?: string[]): CustomFilter;
         /**
          * When native rendering acceleration is turned on, custom shaders need to be called manually when creating and updating properties
          * @version Egret 5.0.3

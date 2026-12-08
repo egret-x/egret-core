@@ -94,6 +94,73 @@ fn main(input: FragmentInput) -> @location(0) vec4<f32> {
     return textureSample(uTexture, uSampler, input.vTextureCoord) * input.vColor;
 }`;
 
+		// ===== 多纹理合批顶点着色器（8纹理槽） =====
+		public static readonly batch_vert: string = `struct Uniforms {
+    projectionVector: vec2<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u: Uniforms;
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) vTextureCoord: vec2<f32>,
+    @location(1) vColor: vec4<f32>,
+    @location(2) @interpolate(flat) vTexIndex: u32,
+};
+
+@vertex
+fn main(
+    @location(0) aVertexPosition: vec2<f32>,
+    @location(1) aTextureCoord: vec2<f32>,
+    @location(2) aColor: vec4<f32>,
+    @location(3) aTexIndex: f32,
+) -> VertexOutput {
+    var output: VertexOutput;
+    let center = vec2<f32>(-1.0, 1.0);
+    output.position = vec4<f32>((aVertexPosition / u.projectionVector) + center, 0.0, 1.0);
+    output.vTextureCoord = aTextureCoord;
+    output.vColor = aColor;
+    output.vTexIndex = u32(aTexIndex + 0.5);
+    return output;
+}`;
+
+		// ===== 多纹理合批片段着色器（8纹理槽，使用dpdx/dpdy+textureSampleGrad满足WGSL一致控制流约束） =====
+		public static readonly texture_batch_frag: string = `struct FragmentInput {
+    @location(0) vTextureCoord: vec2<f32>,
+    @location(1) vColor: vec4<f32>,
+    @location(2) @interpolate(flat) vTexIndex: u32,
+};
+
+@group(0) @binding(1) var uSampler: sampler;
+@group(0) @binding(2) var uTex0: texture_2d<f32>;
+@group(0) @binding(3) var uTex1: texture_2d<f32>;
+@group(0) @binding(4) var uTex2: texture_2d<f32>;
+@group(0) @binding(5) var uTex3: texture_2d<f32>;
+@group(0) @binding(6) var uTex4: texture_2d<f32>;
+@group(0) @binding(7) var uTex5: texture_2d<f32>;
+@group(0) @binding(8) var uTex6: texture_2d<f32>;
+@group(0) @binding(9) var uTex7: texture_2d<f32>;
+
+@fragment
+fn main(input: FragmentInput) -> @location(0) vec4<f32> {
+    let uv = input.vTextureCoord;
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    var texColor: vec4<f32>;
+    switch (input.vTexIndex) {
+        case 0u: { texColor = textureSampleGrad(uTex0, uSampler, uv, dx, dy); }
+        case 1u: { texColor = textureSampleGrad(uTex1, uSampler, uv, dx, dy); }
+        case 2u: { texColor = textureSampleGrad(uTex2, uSampler, uv, dx, dy); }
+        case 3u: { texColor = textureSampleGrad(uTex3, uSampler, uv, dx, dy); }
+        case 4u: { texColor = textureSampleGrad(uTex4, uSampler, uv, dx, dy); }
+        case 5u: { texColor = textureSampleGrad(uTex5, uSampler, uv, dx, dy); }
+        case 6u: { texColor = textureSampleGrad(uTex6, uSampler, uv, dx, dy); }
+        default: { texColor = textureSampleGrad(uTex7, uSampler, uv, dx, dy); }
+    }
+    return texColor * input.vColor;
+}`;
+
 		// ===== 纯色片段着色器（矩形/遮罩）=====
         /**
          * 纯色片段着色器（用于矩形/遮罩）
