@@ -153,7 +153,9 @@ namespace egret.web {
             gl.bindFramebuffer(gl.FRAMEBUFFER, this.frameBuffer);
             this.stencilBuffer = gl.createRenderbuffer();
             gl.bindRenderbuffer(gl.RENDERBUFFER, this.stencilBuffer);
-            gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, this.width, this.height);
+            // WebGL2 要求 renderbufferStorage 使用明确位深的 DEPTH24_STENCIL8，WebGL1 回退为 DEPTH_STENCIL
+            const dsFormat = (gl as any).DEPTH24_STENCIL8 || gl.DEPTH_STENCIL;
+            gl.renderbufferStorage(gl.RENDERBUFFER, dsFormat, this.width, this.height);
             gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, this.stencilBuffer);
 
             // Is unbundling a bug here?

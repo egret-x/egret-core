@@ -11712,6 +11712,9 @@ declare namespace egret {
         pvrtc: boolean;
         astc: boolean;
         etc1: boolean;
+        etc2?: boolean;
+        s3tc?: boolean;
+        bptc?: boolean;
     }
     /**
      * The Capabilities class provides properties that describe the system and runtime that are hosting the application.

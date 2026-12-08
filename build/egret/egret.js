@@ -18870,7 +18870,10 @@ var egret;
                     this._supportedCompressedTexture = {
                         pvrtc: false,
                         astc: false,
-                        etc1: false
+                        etc1: false,
+                        etc2: false,
+                        s3tc: false,
+                        bptc: false
                     };
                     return this._supportedCompressedTexture;
                 }
@@ -26518,8 +26521,8 @@ var egret;
             if (WebGLUtils.canUseWebGL == undefined) {
                 try {
                     var canvas = document.createElement("canvas");
-                    WebGLUtils.canUseWebGL = !!window["WebGLRenderingContext"]
-                        && !!(canvas.getContext("webgl") || canvas.getContext("experimental-webgl"));
+                    WebGLUtils.canUseWebGL = !!(window["WebGL2RenderingContext"] || window["WebGLRenderingContext"])
+                        && !!(canvas.getContext("webgl2") || canvas.getContext("webgl") || canvas.getContext("experimental-webgl"));
                 }
                 catch (e) {
                     WebGLUtils.canUseWebGL = false;

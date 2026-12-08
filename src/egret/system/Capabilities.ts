@@ -237,6 +237,9 @@ namespace egret {
         pvrtc: boolean;
         astc: boolean;
         etc1: boolean;
+        etc2?: boolean;
+        s3tc?: boolean;
+        bptc?: boolean;
     }
 
     /**
@@ -445,7 +448,10 @@ namespace egret {
                 this._supportedCompressedTexture = {
                     pvrtc: false,
                     astc: false,
-                    etc1: false
+                    etc1: false,
+                    etc2: false,
+                    s3tc: false,
+                    bptc: false
                 };
                 return this._supportedCompressedTexture;
             } else {

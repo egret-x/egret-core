@@ -158,14 +158,22 @@ namespace egret.web {
             this.onResize(width, height);
         }
 
+        private vertexBufferAllocated: boolean = false;
+        private vertexBufferByteLength: number = 0;
+
         /**
          * 上传顶点数据
          */
         private uploadVerticesArray(array: any): void {
             let gl: any = this.context;
-
-            gl.bufferData(gl.ARRAY_BUFFER, array, gl.STREAM_DRAW);
-            // gl.bufferSubData(gl.ARRAY_BUFFER, 0, array);
+            const byteLength = array.byteLength || (array.length * 4);
+            if (!this.vertexBufferAllocated || byteLength > this.vertexBufferByteLength) {
+                const allocSize = Math.max(byteLength, 2048 * 4 * 6 * 4);
+                gl.bufferData(gl.ARRAY_BUFFER, allocSize, gl.DYNAMIC_DRAW);
+                this.vertexBufferAllocated = true;
+                this.vertexBufferByteLength = allocSize;
+            }
+            gl.bufferSubData(gl.ARRAY_BUFFER, 0, array);
         }
 
         /**
@@ -258,7 +266,9 @@ namespace egret.web {
         }
 
         public static glContextId: number = 0;
+        public static isWebGL2: boolean = false;
         public glID: number = null;
+        public isWebGL2: boolean = false;
 
         public projectionX: number = NaN;
         public projectionY: number = NaN;
@@ -270,6 +280,9 @@ namespace egret.web {
         public pvrtc: any;
         public astc: any;
         public etc1: any;
+        public etc2: any;
+        public s3tc: any;
+        public bptc: any;
         private _buildSupportedCompressedTextureInfo(/*gl: WebGLRenderingContext, compressedTextureExNames: string[],*/ extensions: any[]): SupportedCompressedTextureInfo[] {
             // if (compressedTextureExNames.length === 0) {
             //     return [];
@@ -319,6 +332,8 @@ namespace egret.web {
 
             let gl = this.context;
             this.$maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+            const maxTexUnits = gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS) || 8;
+            this.maxBatchTextures = Math.min(8, maxTexUnits);
 
             //refactor
             // this._caps.astc = this._gl.getExtension('WEBGL_compressed_texture_astc') || this._gl.getExtension('WEBKIT_WEBGL_compressed_texture_astc');
@@ -346,14 +361,28 @@ namespace egret.web {
             }
 
             this.astc = gl.getExtension('WEBGL_compressed_texture_astc') || gl.getExtension('WEBKIT_WEBGL_compressed_texture_astc');
-            if (this.pvrtc) {
-                this.pvrtc.name = 'WEBGL_compressed_texture_astc';
+            if (this.astc) {
+                this.astc.name = 'WEBGL_compressed_texture_astc';
             }
 
-            //
             this.etc1 = gl.getExtension('WEBGL_compressed_texture_etc1') || gl.getExtension('WEBKIT_WEBGL_compressed_texture_etc1');
             if (this.etc1) {
                 this.etc1.name = 'WEBGL_compressed_texture_etc1';
+            }
+
+            this.etc2 = gl.getExtension('WEBGL_compressed_texture_etc') || gl.getExtension('WEBKIT_WEBGL_compressed_texture_etc');
+            if (this.etc2) {
+                this.etc2.name = 'WEBGL_compressed_texture_etc';
+            }
+
+            this.s3tc = gl.getExtension('WEBGL_compressed_texture_s3tc') || gl.getExtension('WEBKIT_WEBGL_compressed_texture_s3tc');
+            if (this.s3tc) {
+                this.s3tc.name = 'WEBGL_compressed_texture_s3tc';
+            }
+
+            this.bptc = gl.getExtension('EXT_texture_compression_bptc');
+            if (this.bptc) {
+                this.bptc.name = 'EXT_texture_compression_bptc';
             }
             //
             if (egret.Capabilities._supportedCompressedTexture) {
@@ -361,14 +390,20 @@ namespace egret.web {
                 egret.Capabilities._supportedCompressedTexture.pvrtc = !!this.pvrtc;
                 egret.Capabilities._supportedCompressedTexture.astc = !!this.astc;
                 egret.Capabilities._supportedCompressedTexture.etc1 = !!this.etc1;
+                egret.Capabilities._supportedCompressedTexture.etc2 = !!this.etc2;
+                egret.Capabilities._supportedCompressedTexture.s3tc = !!this.s3tc;
+                egret.Capabilities._supportedCompressedTexture.bptc = !!this.bptc;
             } else {
                 (egret.Capabilities as any)['supportedCompressedTexture'] = egret.Capabilities._supportedCompressedTexture || {} as SupportedCompressedTexture;
                 (egret.Capabilities as any)['supportedCompressedTexture'].pvrtc = !!this.pvrtc;
                 (egret.Capabilities as any)['supportedCompressedTexture'].astc = !!this.astc;
                 (egret.Capabilities as any)['supportedCompressedTexture'].etc1 = !!this.etc1;
+                (egret.Capabilities as any)['supportedCompressedTexture'].etc2 = !!this.etc2;
+                (egret.Capabilities as any)['supportedCompressedTexture'].s3tc = !!this.s3tc;
+                (egret.Capabilities as any)['supportedCompressedTexture'].bptc = !!this.bptc;
             }
             //
-            this._supportedCompressedTextureInfo = this._buildSupportedCompressedTextureInfo(/*this.context, compressedTextureExNames,*/[this.etc1,this.astc, this.pvrtc]);
+            this._supportedCompressedTextureInfo = this._buildSupportedCompressedTextureInfo([this.etc2, this.etc1, this.astc, this.bptc, this.s3tc, this.pvrtc]);
         }
 
 
@@ -378,6 +413,9 @@ namespace egret.web {
         }
 
         private handleContextRestored() {
+            this.vertexBufferAllocated = false;
+            this.vertexBufferByteLength = 0;
+            this.bindIndices = false;
             this.initWebGL();
             this.contextLost = false;
         }
@@ -414,6 +452,8 @@ namespace egret.web {
             this.context = gl;
             gl.id = WebGLRenderContext.glContextId++;
             this.glID = gl.id;
+            this.isWebGL2 = !!(gl && (gl["_isWebGL2"] || (typeof WebGL2RenderingContext !== "undefined" && gl instanceof WebGL2RenderingContext)));
+            WebGLRenderContext.isWebGL2 = this.isWebGL2;
 
             gl.disable(gl.DEPTH_TEST);
             gl.disable(gl.CULL_FACE);
@@ -785,12 +825,12 @@ namespace egret.web {
                 }
                 count = meshIndices ? meshIndices.length / 3 : 2;
             }
-            // 应用$filter，因为只可能是colorMatrixFilter，最后两个参数可不传
-            this.drawCmdManager.pushDrawTexture(texture, count, this.$filter, textureWidth, textureHeight);
+            // 应用$filter，无滤镜时支持多纹理合批
+            let texIndex = this.drawCmdManager.pushDrawTexture(texture, count, this.$filter, textureWidth, textureHeight, this.maxBatchTextures);
             buffer.currentTexture = texture;
             this.vao.cacheArrays(buffer, sourceX, sourceY, sourceWidth, sourceHeight,
                 destX, destY, destWidth, destHeight, textureWidth, textureHeight,
-                meshUVs, meshVertices, meshIndices, rotated);
+                meshUVs, meshVertices, meshIndices, rotated, texIndex);
         }
 
         /**
@@ -881,7 +921,8 @@ namespace egret.web {
 
         private readonly vertexCountPerTriangle: number = 3;
         private readonly triangleCountPerQuad: number = 2;
-        private readonly dataCountPerVertex: number = 5;
+        private readonly dataCountPerVertex: number = 6;
+        private maxBatchTextures: number = 8;
 
 
         public $drawWebGL() {
@@ -981,6 +1022,8 @@ namespace egret.web {
                             ///need refactor
                             gl.activeTexture(gl.TEXTURE1);
                             gl.bindTexture(gl.TEXTURE_2D, data.texture[etc_alpha_mask]);
+                        } else if (data.textureCount > 1 && data.textures) {
+                            program = EgretWebGLProgram.getProgram(gl, EgretShaderLib.batch_vert, EgretShaderLib.texture_batch_frag, "texture_batch");
                         }
                         else {
                             program = EgretWebGLProgram.getProgram(gl, EgretShaderLib.default_vert, EgretShaderLib.texture_frag, "texture");
@@ -990,7 +1033,18 @@ namespace egret.web {
                     this.activeProgram(gl, program);
                     this.syncUniforms(program, filter, data.textureWidth, data.textureHeight);
 
-                    offset += this.drawTextureElements(data, offset);
+                    if (!filter && data.textureCount > 1 && data.textures) {
+                        for (let s = 0; s < data.textureCount; s++) {
+                            gl.activeTexture(gl.TEXTURE0 + s);
+                            gl.bindTexture(gl.TEXTURE_2D, data.textures[s]);
+                        }
+                        gl.activeTexture(gl.TEXTURE0);
+                        let size = data.count * 3;
+                        gl.drawElements(gl.TRIANGLES, size, gl.UNSIGNED_SHORT, offset * 2);
+                        offset += size;
+                    } else {
+                        offset += this.drawTextureElements(data, offset);
+                    }
                     break;
                 case DRAWABLE_TYPE.RECT:
 
@@ -1077,14 +1131,17 @@ namespace egret.web {
 
                 for (let key in attribute) {
                     if (key === "aVertexPosition") {
-                        gl.vertexAttribPointer(attribute["aVertexPosition"].location, 2, gl.FLOAT, false, 5 * 4, 0);
+                        gl.vertexAttribPointer(attribute["aVertexPosition"].location, 2, gl.FLOAT, false, 6 * 4, 0);
                         gl.enableVertexAttribArray(attribute["aVertexPosition"].location);
                     } else if (key === "aTextureCoord") {
-                        gl.vertexAttribPointer(attribute["aTextureCoord"].location, 2, gl.FLOAT, false, 5 * 4, 2 * 4);
+                        gl.vertexAttribPointer(attribute["aTextureCoord"].location, 2, gl.FLOAT, false, 6 * 4, 2 * 4);
                         gl.enableVertexAttribArray(attribute["aTextureCoord"].location);
                     } else if (key === "aColor") {
-                        gl.vertexAttribPointer(attribute["aColor"].location, 4, gl.UNSIGNED_BYTE, true, 5 * 4, 4 * 4);
+                        gl.vertexAttribPointer(attribute["aColor"].location, 4, gl.UNSIGNED_BYTE, true, 6 * 4, 4 * 4);
                         gl.enableVertexAttribArray(attribute["aColor"].location);
+                    } else if (key === "aTexIndex") {
+                        gl.vertexAttribPointer(attribute["aTexIndex"].location, 1, gl.FLOAT, false, 6 * 4, 5 * 4);
+                        gl.enableVertexAttribArray(attribute["aTexIndex"].location);
                     }
                 }
 
@@ -1108,6 +1165,9 @@ namespace egret.web {
                 }
                 else if (key === "uSamplerAlphaMask") {
                     uniforms[key].setValue(1);
+                }
+                else if (key.length === 9 && key.indexOf("uSampler") === 0) {
+                    uniforms[key].setValue(key.charCodeAt(8) - 48);
                 }
                 else {
                     let value = filter.$uniforms[key];
@@ -1226,7 +1286,7 @@ namespace egret.web {
             return size;
         }
 
-        private vertSize: number = 5;
+        private vertSize: number = 6;
 
         /**
          * 设置混色

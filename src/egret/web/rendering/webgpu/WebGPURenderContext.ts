@@ -127,7 +127,10 @@ namespace egret.web {
             egret.Capabilities._supportedCompressedTexture = {
                 pvrtc: false,
                 astc: false,
-                etc1: false
+                etc1: false,
+                etc2: false,
+                s3tc: false,
+                bptc: false
             };
 
             // 启动异步初始化
@@ -157,17 +160,25 @@ namespace egret.web {
                     if (adapter.features.has('texture-compression-etc2')) {
                         requiredFeatures.push('texture-compression-etc2');
                     }
+                    if (adapter.features.has('texture-compression-bc')) {
+                        requiredFeatures.push('texture-compression-bc');
+                    }
                 }
                 this.device = await adapter.requestDevice(requiredFeatures.length > 0 ? { requiredFeatures: requiredFeatures as any } : undefined);
                 if (!this.device) {
                     throw new Error('Failed to create WebGPU device');
                 }
 
-                // 按设备实际支持的压缩纹理特性同步Capabilities（WebGPU原生支持ASTC与ETC2/ETC1，不支持PVRTC）
+                // 按设备实际支持的压缩纹理特性同步Capabilities（移动端ASTC/ETC2、桌面端BC/S3TC/BPTC，不支持PVRTC）
+                const hasETC2 = !!(this.device.features && this.device.features.has('texture-compression-etc2'));
+                const hasBC = !!(this.device.features && this.device.features.has('texture-compression-bc'));
                 egret.Capabilities._supportedCompressedTexture = {
                     pvrtc: false,
                     astc: !!(this.device.features && this.device.features.has('texture-compression-astc')),
-                    etc1: !!(this.device.features && this.device.features.has('texture-compression-etc2'))
+                    etc1: hasETC2,
+                    etc2: hasETC2,
+                    s3tc: hasBC,
+                    bptc: hasBC
                 };
 
                 // 设备代数递增并清理上一代device绑定的缓存
@@ -1448,6 +1459,17 @@ namespace egret.web {
                     return { format: 'etc2-rgb8unorm' as GPUTextureFormat, feature: 'texture-compression-etc2', blockWidth: 4, blockHeight: 4, bytesPerBlock: 8 };
                 case 0x9278: // COMPRESSED_RGBA8_ETC2_EAC
                     return { format: 'etc2-rgba8unorm' as GPUTextureFormat, feature: 'texture-compression-etc2', blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 };
+                case 0x83F0: // COMPRESSED_RGB_S3TC_DXT1_EXT
+                case 0x83F1: // COMPRESSED_RGBA_S3TC_DXT1_EXT
+                    return { format: 'bc1-rgba-unorm' as GPUTextureFormat, feature: 'texture-compression-bc', blockWidth: 4, blockHeight: 4, bytesPerBlock: 8 };
+                case 0x83F2: // COMPRESSED_RGBA_S3TC_DXT3_EXT
+                    return { format: 'bc2-rgba-unorm' as GPUTextureFormat, feature: 'texture-compression-bc', blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 };
+                case 0x83F3: // COMPRESSED_RGBA_S3TC_DXT5_EXT
+                    return { format: 'bc3-rgba-unorm' as GPUTextureFormat, feature: 'texture-compression-bc', blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 };
+                case 0x8E8C: // COMPRESSED_RGBA_BPTC_UNORM_EXT (BC7)
+                    return { format: 'bc7-rgba-unorm' as GPUTextureFormat, feature: 'texture-compression-bc', blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 };
+                case 0x8E8D: // COMPRESSED_SRGB_ALPHA_BPTC_UNORM_EXT (BC7 sRGB)
+                    return { format: 'bc7-rgba-unorm-srgb' as GPUTextureFormat, feature: 'texture-compression-bc', blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 };
                 case 0x93B0: return { format: 'astc-4x4-unorm' as GPUTextureFormat, feature: 'texture-compression-astc', blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 };
                 case 0x93B1: return { format: 'astc-5x4-unorm' as GPUTextureFormat, feature: 'texture-compression-astc', blockWidth: 5, blockHeight: 4, bytesPerBlock: 16 };
                 case 0x93B2: return { format: 'astc-5x5-unorm' as GPUTextureFormat, feature: 'texture-compression-astc', blockWidth: 5, blockHeight: 5, bytesPerBlock: 16 };

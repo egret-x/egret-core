@@ -48,7 +48,7 @@ namespace egret.web {
                 } else if (egret.Capabilities.renderMode == 'webgpu') {
                     this.renderMode = "WebGPU";
                 } else {
-                    this.renderMode = "WebGL";
+                    this.renderMode = WebGLRenderContext.isWebGL2 ? "WebGL2" : "WebGL";
                 }
                 this.panelX = styles["x"] === undefined ? 0 : parseInt(styles['x']);
                 this.panelY = styles["y"] === undefined ? 0 : parseInt(styles['y']);

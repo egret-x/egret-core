@@ -50,6 +50,8 @@ namespace egret.web {
         type: number,
         count: number,
         texture: WebGLTexture,
+        textures?: WebGLTexture[],
+        textureCount?: number,
         filter : Filter,
         //uv: any,
         value: string,
@@ -96,33 +98,57 @@ namespace egret.web {
         }
 
         /**
-         * 压入绘制texture指令
+         * 压入绘制texture指令（支持最多maxBatchTextures张纹理合批），返回纹理槽索引(0..7)
          */
-        public pushDrawTexture(texture:any, count:number = 2, filter?:any, textureWidth?:number, textureHeight?:number):void {
-            if(filter) {
-                // 目前有滤镜的情况下不会合并绘制
+        public pushDrawTexture(texture:any, count:number = 2, filter?:any, textureWidth?:number, textureHeight?:number, maxBatchTextures:number = 8):number {
+            if (filter || (texture && texture[etc_alpha_mask]) || maxBatchTextures <= 1) {
+                // 有滤镜或ETC Alpha Mask的情况下不合批
                 let data = this.drawData[this.drawDataLen] || <IDrawData>{};
                 data.type = DRAWABLE_TYPE.TEXTURE;
                 data.texture = texture;
-                data.filter = filter;
+                data.textureCount = 1;
+                data.filter = filter || null;
                 data.count = count;
                 data.textureWidth = textureWidth;
                 data.textureHeight = textureHeight;
                 this.drawData[this.drawDataLen] = data;
                 this.drawDataLen++;
-            } else {
-
-                if (this.drawDataLen == 0 || this.drawData[this.drawDataLen - 1].type != DRAWABLE_TYPE.TEXTURE || texture != this.drawData[this.drawDataLen - 1].texture || this.drawData[this.drawDataLen - 1].filter) {
-                    let data = this.drawData[this.drawDataLen] || <IDrawData>{};
-                    data.type = DRAWABLE_TYPE.TEXTURE;
-                    data.texture = texture;
-                    data.count = 0;
-                    this.drawData[this.drawDataLen] = data;
-                    this.drawDataLen++;
-                }
-                this.drawData[this.drawDataLen - 1].count += count;
-
+                return 0;
             }
+
+            if (this.drawDataLen > 0) {
+                let last = this.drawData[this.drawDataLen - 1];
+                if (last.type == DRAWABLE_TYPE.TEXTURE && !last.filter && (!last.texture || !last.texture[etc_alpha_mask])) {
+                    let textures = last.textures;
+                    let texCount = last.textureCount || 0;
+                    for (let i = 0; i < texCount; i++) {
+                        if (textures[i] === texture) {
+                            last.count += count;
+                            return i;
+                        }
+                    }
+                    if (texCount < maxBatchTextures) {
+                        textures[texCount] = texture;
+                        last.textureCount = texCount + 1;
+                        last.count += count;
+                        return texCount;
+                    }
+                }
+            }
+
+            let data = this.drawData[this.drawDataLen] || <IDrawData>{};
+            if (!data.textures) {
+                data.textures = new Array(8);
+            }
+            data.type = DRAWABLE_TYPE.TEXTURE;
+            data.texture = texture;
+            data.textures[0] = texture;
+            data.textureCount = 1;
+            data.filter = null;
+            data.count = count;
+            this.drawData[this.drawDataLen] = data;
+            this.drawDataLen++;
+            return 0;
         }
 
         public pushChangeSmoothing(texture:WebGLTexture, smoothing:boolean):void {
@@ -295,6 +321,13 @@ namespace egret.web {
                 data.type = 0;
                 data.count = 0;
                 data.texture = null;
+                if (data.textures) {
+                    let texCount = data.textureCount || 0;
+                    for (let t = 0; t < texCount; t++) {
+                        data.textures[t] = null;
+                    }
+                }
+                data.textureCount = 0;
                 data.filter = null;
                 //data.uv = null;
                 data.value = "";

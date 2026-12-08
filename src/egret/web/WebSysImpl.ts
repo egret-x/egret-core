@@ -134,15 +134,15 @@ namespace egret.web {
             stencil: true//设置可以使用模板（用于不规则遮罩）
         };
         let gl: any = null;
-        //todo 是否使用chrome源码names
-        //let contextNames = ["moz-webgl", "webkit-3d", "experimental-webgl", "webgl", "3d"];
-        const names = ["webgl", "experimental-webgl"];
+        // 优先尝试 WebGL2，不支持时平滑降级到 WebGL1
+        const names = ["webgl2", "webgl", "experimental-webgl"];
         for (let i = 0; i < names.length; ++i) {
             try {
                 gl = surface.getContext(names[i], options);
             } catch (e) {
             }
             if (gl) {
+                gl["_isWebGL2"] = (names[i] === "webgl2");
                 break;
             }
         }

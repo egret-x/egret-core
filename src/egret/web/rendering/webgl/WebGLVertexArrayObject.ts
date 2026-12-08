@@ -36,9 +36,9 @@ namespace egret.web {
     export class WebGLVertexArrayObject {
 
         /*定义顶点格式
-        * (x: 8 * 4 = 32) + (y: 8 * 4 = 32) + (u: 8 * 4 = 32) + (v: 8 * 4 = 32) + (tintcolor: 8 * 4 = 32) = (8 * 4 = 32) * (x + y + u + v + tintcolor: 5);
+        * (x + y + u + v + tintcolor + texIndex) = 6 * 4 = 24 bytes
         */
-        private readonly vertSize: number = 5;
+        private readonly vertSize: number = 6;
         private readonly vertByteSize = this.vertSize * 4;
         /*
         *最多单次提交maxQuadsCount这么多quad
@@ -165,7 +165,7 @@ namespace egret.web {
          */
         public cacheArrays(buffer: WebGLRenderBuffer, sourceX: number, sourceY: number, sourceWidth: number, sourceHeight: number,
             destX: number, destY: number, destWidth: number, destHeight: number, textureSourceWidth: number, textureSourceHeight: number,
-            meshUVs?: number[], meshVertices?: number[], meshIndices?: number[], rotated?: boolean): void {
+            meshUVs?: number[], meshVertices?: number[], meshIndices?: number[], rotated?: boolean, texIndex: number = 0): void {
             let alpha = buffer.globalAlpha;
             /*
             * 混入tintcolor => alpha
@@ -225,7 +225,7 @@ namespace egret.web {
                     let i = 0, iD = 0, l = 0;
                     let u = 0, v = 0, x = 0, y = 0;
                     for (i = 0, l = meshUVs.length; i < l; i += 2) {
-                        iD = index + i * 5 / 2;
+                        iD = index + i * 3;
                         x = meshVertices[i];
                         y = meshVertices[i + 1];
                         u = meshUVs[i];
@@ -247,6 +247,7 @@ namespace egret.web {
                             ]);
                         }
                         verticesUint32View[iD + 4] = alpha;
+                        vertices[iD + 5] = texIndex;
                     }
                     for (let i = 0; i < meshIndices.length; i += 3) {
                         let data0 = vertData[meshIndices[i]];
@@ -255,6 +256,7 @@ namespace egret.web {
                         vertices[index++] = data0[2];
                         vertices[index++] = data0[3];
                         verticesUint32View[index++] = alpha;
+                        vertices[index++] = texIndex;
 
                         let data1 = vertData[meshIndices[i + 1]];
                         vertices[index++] = data1[0];
@@ -262,6 +264,7 @@ namespace egret.web {
                         vertices[index++] = data1[2];
                         vertices[index++] = data1[3];
                         verticesUint32View[index++] = alpha;
+                        vertices[index++] = texIndex;
 
                         let data2 = vertData[meshIndices[i + 2]];
                         vertices[index++] = data2[0];
@@ -269,6 +272,7 @@ namespace egret.web {
                         vertices[index++] = data2[2];
                         vertices[index++] = data2[3];
                         verticesUint32View[index++] = alpha;
+                        vertices[index++] = texIndex;
 
                         // 填充数据
                         vertices[index++] = data2[0];
@@ -276,6 +280,7 @@ namespace egret.web {
                         vertices[index++] = data2[2];
                         vertices[index++] = data2[3];
                         verticesUint32View[index++] = alpha;
+                        vertices[index++] = texIndex;
                     }
 
                     let meshNum = meshIndices.length / 3;
@@ -291,7 +296,7 @@ namespace egret.web {
                     let i = 0, iD = 0, l = 0;
                     let u = 0, v = 0, x = 0, y = 0;
                     for (i = 0, l = meshUVs.length; i < l; i += 2) {
-                        iD = index + i * 5 / 2;
+                        iD = index + i * 3;
                         x = meshVertices[i];
                         y = meshVertices[i + 1];
                         u = meshUVs[i];
@@ -308,8 +313,9 @@ namespace egret.web {
                             vertices[iD + 2] = (sourceX + u * sourceWidth) / textureSourceWidth;
                             vertices[iD + 3] = (sourceY + v * sourceHeight) / textureSourceHeight;
                         }
-                        // alpha
+                        // alpha & texIndex
                         verticesUint32View[iD + 4] = alpha;
+                        vertices[iD + 5] = texIndex;
                     }
                     // 缓存索引数组
                     if (this.hasMesh) {
@@ -341,32 +347,36 @@ namespace egret.web {
                     // uv
                     vertices[index++] = sourceWidth + sourceX;
                     vertices[index++] = sourceY;
-                    // alpha
+                    // alpha & texIndex
                     verticesUint32View[index++] = alpha;
+                    vertices[index++] = texIndex;
                     // xy
                     vertices[index++] = a * w + tx;
                     vertices[index++] = b * w + ty;
                     // uv
                     vertices[index++] = sourceWidth + sourceX;
                     vertices[index++] = sourceHeight + sourceY;
-                    // alpha
+                    // alpha & texIndex
                     verticesUint32View[index++] = alpha;
+                    vertices[index++] = texIndex;
                     // xy
                     vertices[index++] = a * w + c * h + tx;
                     vertices[index++] = d * h + b * w + ty;
                     // uv
                     vertices[index++] = sourceX;
                     vertices[index++] = sourceHeight + sourceY;
-                    // alpha
+                    // alpha & texIndex
                     verticesUint32View[index++] = alpha;
+                    vertices[index++] = texIndex;
                     // xy
                     vertices[index++] = c * h + tx;
                     vertices[index++] = d * h + ty;
                     // uv
                     vertices[index++] = sourceX;
                     vertices[index++] = sourceY;
-                    // alpha
+                    // alpha & texIndex
                     verticesUint32View[index++] = alpha;
+                    vertices[index++] = texIndex;
                 }
                 else {
                     sourceWidth = sourceWidth / width;
@@ -377,32 +387,36 @@ namespace egret.web {
                     // uv
                     vertices[index++] = sourceX;
                     vertices[index++] = sourceY;
-                    // alpha
+                    // alpha & texIndex
                     verticesUint32View[index++] = alpha;
+                    vertices[index++] = texIndex;
                     // xy
                     vertices[index++] = a * w + tx;
                     vertices[index++] = b * w + ty;
                     // uv
                     vertices[index++] = sourceWidth + sourceX;
                     vertices[index++] = sourceY;
-                    // alpha
+                    // alpha & texIndex
                     verticesUint32View[index++] = alpha;
+                    vertices[index++] = texIndex;
                     // xy
                     vertices[index++] = a * w + c * h + tx;
                     vertices[index++] = d * h + b * w + ty;
                     // uv
                     vertices[index++] = sourceWidth + sourceX;
                     vertices[index++] = sourceHeight + sourceY;
-                    // alpha
+                    // alpha & texIndex
                     verticesUint32View[index++] = alpha;
+                    vertices[index++] = texIndex;
                     // xy
                     vertices[index++] = c * h + tx;
                     vertices[index++] = d * h + ty;
                     // uv
                     vertices[index++] = sourceX;
                     vertices[index++] = sourceHeight + sourceY;
-                    // alpha
+                    // alpha & texIndex
                     verticesUint32View[index++] = alpha;
+                    vertices[index++] = texIndex;
                 }
                 // 缓存索引数组
                 if (this.hasMesh) {

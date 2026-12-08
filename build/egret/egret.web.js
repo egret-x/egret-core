@@ -224,9 +224,9 @@ var egret;
         var WebGLVertexArrayObject = /** @class */ (function () {
             function WebGLVertexArrayObject() {
                 /*定义顶点格式
-                * (x: 8 * 4 = 32) + (y: 8 * 4 = 32) + (u: 8 * 4 = 32) + (v: 8 * 4 = 32) + (tintcolor: 8 * 4 = 32) = (8 * 4 = 32) * (x + y + u + v + tintcolor: 5);
+                * (x + y + u + v + tintcolor + texIndex) = 6 * 4 = 24 bytes
                 */
-                this.vertSize = 5;
+                this.vertSize = 6;
                 this.vertByteSize = this.vertSize * 4;
                 /*
                 *最多单次提交maxQuadsCount这么多quad
@@ -338,7 +338,8 @@ var egret;
             /**
              * 缓存一组顶点
              */
-            WebGLVertexArrayObject.prototype.cacheArrays = function (buffer, sourceX, sourceY, sourceWidth, sourceHeight, destX, destY, destWidth, destHeight, textureSourceWidth, textureSourceHeight, meshUVs, meshVertices, meshIndices, rotated) {
+            WebGLVertexArrayObject.prototype.cacheArrays = function (buffer, sourceX, sourceY, sourceWidth, sourceHeight, destX, destY, destWidth, destHeight, textureSourceWidth, textureSourceHeight, meshUVs, meshVertices, meshIndices, rotated, texIndex) {
+                if (texIndex === void 0) { texIndex = 0; }
                 var alpha = buffer.globalAlpha;
                 /*
                 * 混入tintcolor => alpha
@@ -393,7 +394,7 @@ var egret;
                         var i = 0, iD = 0, l = 0;
                         var u = 0, v = 0, x = 0, y = 0;
                         for (i = 0, l = meshUVs.length; i < l; i += 2) {
-                            iD = index + i * 5 / 2;
+                            iD = index + i * 3;
                             x = meshVertices[i];
                             y = meshVertices[i + 1];
                             u = meshUVs[i];
@@ -415,6 +416,7 @@ var egret;
                                 ]);
                             }
                             verticesUint32View[iD + 4] = alpha;
+                            vertices[iD + 5] = texIndex;
                         }
                         for (var i_1 = 0; i_1 < meshIndices.length; i_1 += 3) {
                             var data0 = vertData[meshIndices[i_1]];
@@ -423,24 +425,28 @@ var egret;
                             vertices[index++] = data0[2];
                             vertices[index++] = data0[3];
                             verticesUint32View[index++] = alpha;
+                            vertices[index++] = texIndex;
                             var data1 = vertData[meshIndices[i_1 + 1]];
                             vertices[index++] = data1[0];
                             vertices[index++] = data1[1];
                             vertices[index++] = data1[2];
                             vertices[index++] = data1[3];
                             verticesUint32View[index++] = alpha;
+                            vertices[index++] = texIndex;
                             var data2 = vertData[meshIndices[i_1 + 2]];
                             vertices[index++] = data2[0];
                             vertices[index++] = data2[1];
                             vertices[index++] = data2[2];
                             vertices[index++] = data2[3];
                             verticesUint32View[index++] = alpha;
+                            vertices[index++] = texIndex;
                             // 填充数据
                             vertices[index++] = data2[0];
                             vertices[index++] = data2[1];
                             vertices[index++] = data2[2];
                             vertices[index++] = data2[3];
                             verticesUint32View[index++] = alpha;
+                            vertices[index++] = texIndex;
                         }
                         var meshNum = meshIndices.length / 3;
                         this.vertexIndex += 4 * meshNum;
@@ -455,7 +461,7 @@ var egret;
                         var i = 0, iD = 0, l = 0;
                         var u = 0, v = 0, x = 0, y = 0;
                         for (i = 0, l = meshUVs.length; i < l; i += 2) {
-                            iD = index + i * 5 / 2;
+                            iD = index + i * 3;
                             x = meshVertices[i];
                             y = meshVertices[i + 1];
                             u = meshUVs[i];
@@ -472,8 +478,9 @@ var egret;
                                 vertices[iD + 2] = (sourceX + u * sourceWidth) / textureSourceWidth;
                                 vertices[iD + 3] = (sourceY + v * sourceHeight) / textureSourceHeight;
                             }
-                            // alpha
+                            // alpha & texIndex
                             verticesUint32View[iD + 4] = alpha;
+                            vertices[iD + 5] = texIndex;
                         }
                         // 缓存索引数组
                         if (this.hasMesh) {
@@ -505,32 +512,36 @@ var egret;
                         // uv
                         vertices[index++] = sourceWidth + sourceX;
                         vertices[index++] = sourceY;
-                        // alpha
+                        // alpha & texIndex
                         verticesUint32View[index++] = alpha;
+                        vertices[index++] = texIndex;
                         // xy
                         vertices[index++] = a * w + tx;
                         vertices[index++] = b * w + ty;
                         // uv
                         vertices[index++] = sourceWidth + sourceX;
                         vertices[index++] = sourceHeight + sourceY;
-                        // alpha
+                        // alpha & texIndex
                         verticesUint32View[index++] = alpha;
+                        vertices[index++] = texIndex;
                         // xy
                         vertices[index++] = a * w + c * h + tx;
                         vertices[index++] = d * h + b * w + ty;
                         // uv
                         vertices[index++] = sourceX;
                         vertices[index++] = sourceHeight + sourceY;
-                        // alpha
+                        // alpha & texIndex
                         verticesUint32View[index++] = alpha;
+                        vertices[index++] = texIndex;
                         // xy
                         vertices[index++] = c * h + tx;
                         vertices[index++] = d * h + ty;
                         // uv
                         vertices[index++] = sourceX;
                         vertices[index++] = sourceY;
-                        // alpha
+                        // alpha & texIndex
                         verticesUint32View[index++] = alpha;
+                        vertices[index++] = texIndex;
                     }
                     else {
                         sourceWidth = sourceWidth / width;
@@ -541,32 +552,36 @@ var egret;
                         // uv
                         vertices[index++] = sourceX;
                         vertices[index++] = sourceY;
-                        // alpha
+                        // alpha & texIndex
                         verticesUint32View[index++] = alpha;
+                        vertices[index++] = texIndex;
                         // xy
                         vertices[index++] = a * w + tx;
                         vertices[index++] = b * w + ty;
                         // uv
                         vertices[index++] = sourceWidth + sourceX;
                         vertices[index++] = sourceY;
-                        // alpha
+                        // alpha & texIndex
                         verticesUint32View[index++] = alpha;
+                        vertices[index++] = texIndex;
                         // xy
                         vertices[index++] = a * w + c * h + tx;
                         vertices[index++] = d * h + b * w + ty;
                         // uv
                         vertices[index++] = sourceWidth + sourceX;
                         vertices[index++] = sourceHeight + sourceY;
-                        // alpha
+                        // alpha & texIndex
                         verticesUint32View[index++] = alpha;
+                        vertices[index++] = texIndex;
                         // xy
                         vertices[index++] = c * h + tx;
                         vertices[index++] = d * h + ty;
                         // uv
                         vertices[index++] = sourceX;
                         vertices[index++] = sourceHeight + sourceY;
-                        // alpha
+                        // alpha & texIndex
                         verticesUint32View[index++] = alpha;
+                        vertices[index++] = texIndex;
                     }
                     // 缓存索引数组
                     if (this.hasMesh) {
@@ -4314,9 +4329,8 @@ var egret;
                 stencil: true //设置可以使用模板（用于不规则遮罩）
             };
             var gl = null;
-            //todo 是否使用chrome源码names
-            //let contextNames = ["moz-webgl", "webkit-3d", "experimental-webgl", "webgl", "3d"];
-            var names = ["webgl", "experimental-webgl"];
+            // 优先尝试 WebGL2，不支持时平滑降级到 WebGL1
+            var names = ["webgl2", "webgl", "experimental-webgl"];
             for (var i = 0; i < names.length; ++i) {
                 try {
                     gl = surface.getContext(names[i], options);
@@ -4324,6 +4338,7 @@ var egret;
                 catch (e) {
                 }
                 if (gl) {
+                    gl["_isWebGL2"] = (names[i] === "webgl2");
                     break;
                 }
             }
@@ -4967,7 +4982,7 @@ var egret;
                         this.renderMode = "WebGPU";
                     }
                     else {
-                        this.renderMode = "WebGL";
+                        this.renderMode = web.WebGLRenderContext.isWebGL2 ? "WebGL2" : "WebGL";
                     }
                     this.panelX = styles["x"] === undefined ? 0 : parseInt(styles['x']);
                     this.panelY = styles["y"] === undefined ? 0 : parseInt(styles['y']);
@@ -5973,33 +5988,57 @@ var egret;
                 this.drawData[this.drawDataLen - 1].count += 2;
             };
             /**
-             * 压入绘制texture指令
+             * 压入绘制texture指令（支持最多maxBatchTextures张纹理合批），返回纹理槽索引(0..7)
              */
-            WebGLDrawCmdManager.prototype.pushDrawTexture = function (texture, count, filter, textureWidth, textureHeight) {
+            WebGLDrawCmdManager.prototype.pushDrawTexture = function (texture, count, filter, textureWidth, textureHeight, maxBatchTextures) {
                 if (count === void 0) { count = 2; }
-                if (filter) {
-                    // 目前有滤镜的情况下不会合并绘制
-                    var data = this.drawData[this.drawDataLen] || {};
-                    data.type = 0 /* TEXTURE */;
-                    data.texture = texture;
-                    data.filter = filter;
-                    data.count = count;
-                    data.textureWidth = textureWidth;
-                    data.textureHeight = textureHeight;
-                    this.drawData[this.drawDataLen] = data;
+                if (maxBatchTextures === void 0) { maxBatchTextures = 8; }
+                if (filter || (texture && texture[egret.etc_alpha_mask]) || maxBatchTextures <= 1) {
+                    // 有滤镜或ETC Alpha Mask的情况下不合批
+                    var data_1 = this.drawData[this.drawDataLen] || {};
+                    data_1.type = 0 /* TEXTURE */;
+                    data_1.texture = texture;
+                    data_1.textureCount = 1;
+                    data_1.filter = filter || null;
+                    data_1.count = count;
+                    data_1.textureWidth = textureWidth;
+                    data_1.textureHeight = textureHeight;
+                    this.drawData[this.drawDataLen] = data_1;
                     this.drawDataLen++;
+                    return 0;
                 }
-                else {
-                    if (this.drawDataLen == 0 || this.drawData[this.drawDataLen - 1].type != 0 /* TEXTURE */ || texture != this.drawData[this.drawDataLen - 1].texture || this.drawData[this.drawDataLen - 1].filter) {
-                        var data = this.drawData[this.drawDataLen] || {};
-                        data.type = 0 /* TEXTURE */;
-                        data.texture = texture;
-                        data.count = 0;
-                        this.drawData[this.drawDataLen] = data;
-                        this.drawDataLen++;
+                if (this.drawDataLen > 0) {
+                    var last = this.drawData[this.drawDataLen - 1];
+                    if (last.type == 0 /* TEXTURE */ && !last.filter && (!last.texture || !last.texture[egret.etc_alpha_mask])) {
+                        var textures = last.textures;
+                        var texCount = last.textureCount || 0;
+                        for (var i = 0; i < texCount; i++) {
+                            if (textures[i] === texture) {
+                                last.count += count;
+                                return i;
+                            }
+                        }
+                        if (texCount < maxBatchTextures) {
+                            textures[texCount] = texture;
+                            last.textureCount = texCount + 1;
+                            last.count += count;
+                            return texCount;
+                        }
                     }
-                    this.drawData[this.drawDataLen - 1].count += count;
                 }
+                var data = this.drawData[this.drawDataLen] || {};
+                if (!data.textures) {
+                    data.textures = new Array(8);
+                }
+                data.type = 0 /* TEXTURE */;
+                data.texture = texture;
+                data.textures[0] = texture;
+                data.textureCount = 1;
+                data.filter = null;
+                data.count = count;
+                this.drawData[this.drawDataLen] = data;
+                this.drawDataLen++;
+                return 0;
             };
             WebGLDrawCmdManager.prototype.pushChangeSmoothing = function (texture, smoothing) {
                 texture["smoothing"] = smoothing;
@@ -6157,6 +6196,13 @@ var egret;
                     data.type = 0;
                     data.count = 0;
                     data.texture = null;
+                    if (data.textures) {
+                        var texCount = data.textureCount || 0;
+                        for (var t = 0; t < texCount; t++) {
+                            data.textures[t] = null;
+                        }
+                    }
+                    data.textureCount = 0;
                     data.filter = null;
                     //data.uv = null;
                     data.value = "";
@@ -6312,7 +6358,9 @@ var egret;
                 gl.bindFramebuffer(gl.FRAMEBUFFER, this.frameBuffer);
                 this.stencilBuffer = gl.createRenderbuffer();
                 gl.bindRenderbuffer(gl.RENDERBUFFER, this.stencilBuffer);
-                gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, this.width, this.height);
+                // WebGL2 要求 renderbufferStorage 使用明确位深的 DEPTH24_STENCIL8，WebGL1 回退为 DEPTH_STENCIL
+                var dsFormat = gl.DEPTH24_STENCIL8 || gl.DEPTH_STENCIL;
+                gl.renderbufferStorage(gl.RENDERBUFFER, dsFormat, this.width, this.height);
                 gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, this.stencilBuffer);
                 // Is unbundling a bug here?
                 // gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -6370,7 +6418,10 @@ var egret;
             function WebGLRenderContext(width, height, context) {
                 //
                 this._defaultEmptyTexture = null;
+                this.vertexBufferAllocated = false;
+                this.vertexBufferByteLength = 0;
                 this.glID = null;
+                this.isWebGL2 = false;
                 this.projectionX = NaN;
                 this.projectionY = NaN;
                 this.contextLost = false;
@@ -6379,8 +6430,9 @@ var egret;
                 this.$scissorState = false;
                 this.vertexCountPerTriangle = 3;
                 this.triangleCountPerQuad = 2;
-                this.dataCountPerVertex = 5;
-                this.vertSize = 5;
+                this.dataCountPerVertex = 6;
+                this.maxBatchTextures = 8;
+                this.vertSize = 6;
                 //for 3D&2D
                 /**
                  * @private
@@ -6473,8 +6525,14 @@ var egret;
              */
             WebGLRenderContext.prototype.uploadVerticesArray = function (array) {
                 var gl = this.context;
-                gl.bufferData(gl.ARRAY_BUFFER, array, gl.STREAM_DRAW);
-                // gl.bufferSubData(gl.ARRAY_BUFFER, 0, array);
+                var byteLength = array.byteLength || (array.length * 4);
+                if (!this.vertexBufferAllocated || byteLength > this.vertexBufferByteLength) {
+                    var allocSize = Math.max(byteLength, 2048 * 4 * 6 * 4);
+                    gl.bufferData(gl.ARRAY_BUFFER, allocSize, gl.DYNAMIC_DRAW);
+                    this.vertexBufferAllocated = true;
+                    this.vertexBufferByteLength = allocSize;
+                }
+                gl.bufferSubData(gl.ARRAY_BUFFER, 0, array);
             };
             /**
              * 上传索引数据
@@ -6573,6 +6631,8 @@ var egret;
                 context ? this.setContext(context) : this.getWebGLContext();
                 var gl = this.context;
                 this.$maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+                var maxTexUnits = gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS) || 8;
+                this.maxBatchTextures = Math.min(8, maxTexUnits);
                 //refactor
                 // this._caps.astc = this._gl.getExtension('WEBGL_compressed_texture_astc') || this._gl.getExtension('WEBKIT_WEBGL_compressed_texture_astc');
                 // this._caps.s3tc = this._gl.getExtension('WEBGL_compressed_texture_s3tc') || this._gl.getExtension('WEBKIT_WEBGL_compressed_texture_s3tc');
@@ -6596,13 +6656,24 @@ var egret;
                     this.pvrtc.name = 'WEBGL_compressed_texture_pvrtc';
                 }
                 this.astc = gl.getExtension('WEBGL_compressed_texture_astc') || gl.getExtension('WEBKIT_WEBGL_compressed_texture_astc');
-                if (this.pvrtc) {
-                    this.pvrtc.name = 'WEBGL_compressed_texture_astc';
+                if (this.astc) {
+                    this.astc.name = 'WEBGL_compressed_texture_astc';
                 }
-                //
                 this.etc1 = gl.getExtension('WEBGL_compressed_texture_etc1') || gl.getExtension('WEBKIT_WEBGL_compressed_texture_etc1');
                 if (this.etc1) {
                     this.etc1.name = 'WEBGL_compressed_texture_etc1';
+                }
+                this.etc2 = gl.getExtension('WEBGL_compressed_texture_etc') || gl.getExtension('WEBKIT_WEBGL_compressed_texture_etc');
+                if (this.etc2) {
+                    this.etc2.name = 'WEBGL_compressed_texture_etc';
+                }
+                this.s3tc = gl.getExtension('WEBGL_compressed_texture_s3tc') || gl.getExtension('WEBKIT_WEBGL_compressed_texture_s3tc');
+                if (this.s3tc) {
+                    this.s3tc.name = 'WEBGL_compressed_texture_s3tc';
+                }
+                this.bptc = gl.getExtension('EXT_texture_compression_bptc');
+                if (this.bptc) {
+                    this.bptc.name = 'EXT_texture_compression_bptc';
                 }
                 //
                 if (egret.Capabilities._supportedCompressedTexture) {
@@ -6610,20 +6681,29 @@ var egret;
                     egret.Capabilities._supportedCompressedTexture.pvrtc = !!this.pvrtc;
                     egret.Capabilities._supportedCompressedTexture.astc = !!this.astc;
                     egret.Capabilities._supportedCompressedTexture.etc1 = !!this.etc1;
+                    egret.Capabilities._supportedCompressedTexture.etc2 = !!this.etc2;
+                    egret.Capabilities._supportedCompressedTexture.s3tc = !!this.s3tc;
+                    egret.Capabilities._supportedCompressedTexture.bptc = !!this.bptc;
                 }
                 else {
                     egret.Capabilities['supportedCompressedTexture'] = egret.Capabilities._supportedCompressedTexture || {};
                     egret.Capabilities['supportedCompressedTexture'].pvrtc = !!this.pvrtc;
                     egret.Capabilities['supportedCompressedTexture'].astc = !!this.astc;
                     egret.Capabilities['supportedCompressedTexture'].etc1 = !!this.etc1;
+                    egret.Capabilities['supportedCompressedTexture'].etc2 = !!this.etc2;
+                    egret.Capabilities['supportedCompressedTexture'].s3tc = !!this.s3tc;
+                    egret.Capabilities['supportedCompressedTexture'].bptc = !!this.bptc;
                 }
                 //
-                this._supportedCompressedTextureInfo = this._buildSupportedCompressedTextureInfo(/*this.context, compressedTextureExNames,*/ [this.etc1, this.astc, this.pvrtc]);
+                this._supportedCompressedTextureInfo = this._buildSupportedCompressedTextureInfo([this.etc2, this.etc1, this.astc, this.bptc, this.s3tc, this.pvrtc]);
             };
             WebGLRenderContext.prototype.handleContextLost = function () {
                 this.contextLost = true;
             };
             WebGLRenderContext.prototype.handleContextRestored = function () {
+                this.vertexBufferAllocated = false;
+                this.vertexBufferByteLength = 0;
+                this.bindIndices = false;
                 this.initWebGL();
                 this.contextLost = false;
             };
@@ -6658,6 +6738,8 @@ var egret;
                 this.context = gl;
                 gl.id = WebGLRenderContext.glContextId++;
                 this.glID = gl.id;
+                this.isWebGL2 = !!(gl && (gl["_isWebGL2"] || (typeof WebGL2RenderingContext !== "undefined" && gl instanceof WebGL2RenderingContext)));
+                WebGLRenderContext.isWebGL2 = this.isWebGL2;
                 gl.disable(gl.DEPTH_TEST);
                 gl.disable(gl.CULL_FACE);
                 gl.enable(gl.BLEND);
@@ -6988,10 +7070,10 @@ var egret;
                     }
                     count = meshIndices ? meshIndices.length / 3 : 2;
                 }
-                // 应用$filter，因为只可能是colorMatrixFilter，最后两个参数可不传
-                this.drawCmdManager.pushDrawTexture(texture, count, this.$filter, textureWidth, textureHeight);
+                // 应用$filter，无滤镜时支持多纹理合批
+                var texIndex = this.drawCmdManager.pushDrawTexture(texture, count, this.$filter, textureWidth, textureHeight, this.maxBatchTextures);
                 buffer.currentTexture = texture;
-                this.vao.cacheArrays(buffer, sourceX, sourceY, sourceWidth, sourceHeight, destX, destY, destWidth, destHeight, textureWidth, textureHeight, meshUVs, meshVertices, meshIndices, rotated);
+                this.vao.cacheArrays(buffer, sourceX, sourceY, sourceWidth, sourceHeight, destX, destY, destWidth, destHeight, textureWidth, textureHeight, meshUVs, meshVertices, meshIndices, rotated, texIndex);
             };
             /**
              * 绘制矩形（仅用于遮罩擦除等）
@@ -7151,13 +7233,28 @@ var egret;
                                 gl.activeTexture(gl.TEXTURE1);
                                 gl.bindTexture(gl.TEXTURE_2D, data.texture[egret.etc_alpha_mask]);
                             }
+                            else if (data.textureCount > 1 && data.textures) {
+                                program = web.EgretWebGLProgram.getProgram(gl, web.EgretShaderLib.batch_vert, web.EgretShaderLib.texture_batch_frag, "texture_batch");
+                            }
                             else {
                                 program = web.EgretWebGLProgram.getProgram(gl, web.EgretShaderLib.default_vert, web.EgretShaderLib.texture_frag, "texture");
                             }
                         }
                         this.activeProgram(gl, program);
                         this.syncUniforms(program, filter, data.textureWidth, data.textureHeight);
-                        offset += this.drawTextureElements(data, offset);
+                        if (!filter && data.textureCount > 1 && data.textures) {
+                            for (var s = 0; s < data.textureCount; s++) {
+                                gl.activeTexture(gl.TEXTURE0 + s);
+                                gl.bindTexture(gl.TEXTURE_2D, data.textures[s]);
+                            }
+                            gl.activeTexture(gl.TEXTURE0);
+                            var size = data.count * 3;
+                            gl.drawElements(gl.TRIANGLES, size, gl.UNSIGNED_SHORT, offset * 2);
+                            offset += size;
+                        }
+                        else {
+                            offset += this.drawTextureElements(data, offset);
+                        }
                         break;
                     case 1 /* RECT */:
                         program = web.EgretWebGLProgram.getProgram(gl, web.EgretShaderLib.default_vert, web.EgretShaderLib.primitive_frag, "primitive");
@@ -7233,16 +7330,20 @@ var egret;
                     var attribute = program.attributes;
                     for (var key in attribute) {
                         if (key === "aVertexPosition") {
-                            gl.vertexAttribPointer(attribute["aVertexPosition"].location, 2, gl.FLOAT, false, 5 * 4, 0);
+                            gl.vertexAttribPointer(attribute["aVertexPosition"].location, 2, gl.FLOAT, false, 6 * 4, 0);
                             gl.enableVertexAttribArray(attribute["aVertexPosition"].location);
                         }
                         else if (key === "aTextureCoord") {
-                            gl.vertexAttribPointer(attribute["aTextureCoord"].location, 2, gl.FLOAT, false, 5 * 4, 2 * 4);
+                            gl.vertexAttribPointer(attribute["aTextureCoord"].location, 2, gl.FLOAT, false, 6 * 4, 2 * 4);
                             gl.enableVertexAttribArray(attribute["aTextureCoord"].location);
                         }
                         else if (key === "aColor") {
-                            gl.vertexAttribPointer(attribute["aColor"].location, 4, gl.UNSIGNED_BYTE, true, 5 * 4, 4 * 4);
+                            gl.vertexAttribPointer(attribute["aColor"].location, 4, gl.UNSIGNED_BYTE, true, 6 * 4, 4 * 4);
                             gl.enableVertexAttribArray(attribute["aColor"].location);
+                        }
+                        else if (key === "aTexIndex") {
+                            gl.vertexAttribPointer(attribute["aTexIndex"].location, 1, gl.FLOAT, false, 6 * 4, 5 * 4);
+                            gl.enableVertexAttribArray(attribute["aTexIndex"].location);
                         }
                     }
                     this.currentProgram = program;
@@ -7266,6 +7367,9 @@ var egret;
                     }
                     else if (key === "uSamplerAlphaMask") {
                         uniforms[key].setValue(1);
+                    }
+                    else if (key.length === 9 && key.indexOf("uSampler") === 0) {
+                        uniforms[key].setValue(key.charCodeAt(8) - 48);
                     }
                     else {
                         var value = filter.$uniforms[key];
@@ -7484,6 +7588,7 @@ var egret;
                 WebGLRenderContext.blendModesForGL["destination-in"] = [0, 770];
             };
             WebGLRenderContext.glContextId = 0;
+            WebGLRenderContext.isWebGL2 = false;
             WebGLRenderContext.blendModesForGL = null;
             return WebGLRenderContext;
         }());
@@ -10268,6 +10373,8 @@ var egret;
             EgretShaderLib.glow_frag = "precision highp float;\r\nvarying vec2 vTextureCoord;\r\n\r\nuniform sampler2D uSampler;\r\n\r\nuniform float dist;\r\nuniform float angle;\r\nuniform vec4 color;\r\nuniform float alpha;\r\nuniform float blurX;\r\nuniform float blurY;\r\n// uniform vec4 quality;\r\nuniform float strength;\r\nuniform float inner;\r\nuniform float knockout;\r\nuniform float hideObject;\r\n\r\nuniform vec2 uTextureSize;\r\n\r\nfloat random(vec2 scale)\r\n{\r\n    return fract(sin(dot(gl_FragCoord.xy, scale)) * 43758.5453);\r\n}\r\n\r\nvoid main(void) {\r\n    vec2 px = vec2(1.0 / uTextureSize.x, 1.0 / uTextureSize.y);\r\n    // TODO 自动调节采样次数？\r\n    const float linearSamplingTimes = 7.0;\r\n    const float circleSamplingTimes = 12.0;\r\n    vec4 ownColor = texture2D(uSampler, vTextureCoord);\r\n    vec4 curColor;\r\n    float totalAlpha = 0.0;\r\n    float maxTotalAlpha = 0.0;\r\n    float curDistanceX = 0.0;\r\n    float curDistanceY = 0.0;\r\n    float offsetX = dist * cos(angle) * px.x;\r\n    float offsetY = dist * sin(angle) * px.y;\r\n\r\n    const float PI = 3.14159265358979323846264;\r\n    float cosAngle;\r\n    float sinAngle;\r\n    float offset = PI * 2.0 / circleSamplingTimes * random(vec2(12.9898, 78.233));\r\n    float stepX = blurX * px.x / linearSamplingTimes;\r\n    float stepY = blurY * px.y / linearSamplingTimes;\r\n    for (float a = 0.0; a <= PI * 2.0; a += PI * 2.0 / circleSamplingTimes) {\r\n        cosAngle = cos(a + offset);\r\n        sinAngle = sin(a + offset);\r\n        for (float i = 1.0; i <= linearSamplingTimes; i++) {\r\n            curDistanceX = i * stepX * cosAngle;\r\n            curDistanceY = i * stepY * sinAngle;\r\n            if (vTextureCoord.x + curDistanceX - offsetX >= 0.0 && vTextureCoord.y + curDistanceY + offsetY <= 1.0){\r\n                curColor = texture2D(uSampler, vec2(vTextureCoord.x + curDistanceX - offsetX, vTextureCoord.y + curDistanceY + offsetY));\r\n                totalAlpha += (linearSamplingTimes - i) * curColor.a;\r\n            }\r\n            maxTotalAlpha += (linearSamplingTimes - i);\r\n        }\r\n    }\r\n\r\n    ownColor.a = max(ownColor.a, 0.0001);\r\n    ownColor.rgb = ownColor.rgb / ownColor.a;\r\n\r\n    float outerGlowAlpha = (totalAlpha / maxTotalAlpha) * strength * alpha * (1. - inner) * max(min(hideObject, knockout), 1. - ownColor.a);\r\n    float innerGlowAlpha = ((maxTotalAlpha - totalAlpha) / maxTotalAlpha) * strength * alpha * inner * ownColor.a;\r\n\r\n    ownColor.a = max(ownColor.a * knockout * (1. - hideObject), 0.0001);\r\n    vec3 mix1 = mix(ownColor.rgb, color.rgb, innerGlowAlpha / (innerGlowAlpha + ownColor.a));\r\n    vec3 mix2 = mix(mix1, color.rgb, outerGlowAlpha / (innerGlowAlpha + ownColor.a + outerGlowAlpha));\r\n    float resultAlpha = min(ownColor.a + outerGlowAlpha + innerGlowAlpha, 1.);\r\n    gl_FragColor = vec4(mix2 * resultAlpha, resultAlpha);\r\n}";
             EgretShaderLib.primitive_frag = "precision lowp float;\r\nvarying vec2 vTextureCoord;\r\nvarying vec4 vColor;\r\n\r\nvoid main(void) {\r\n    gl_FragColor = vColor;\r\n}";
             EgretShaderLib.texture_frag = "precision lowp float;\r\nvarying vec2 vTextureCoord;\r\nvarying vec4 vColor;\r\nuniform sampler2D uSampler;\r\n\r\nvoid main(void) {\r\n    gl_FragColor = texture2D(uSampler, vTextureCoord) * vColor;\r\n}";
+            EgretShaderLib.batch_vert = "attribute vec2 aVertexPosition;\r\nattribute vec2 aTextureCoord;\r\nattribute vec4 aColor;\r\nattribute float aTexIndex;\r\n\r\nuniform vec2 projectionVector;\r\n\r\nvarying vec2 vTextureCoord;\r\nvarying vec4 vColor;\r\nvarying float vTexIndex;\r\n\r\nconst vec2 center = vec2(-1.0, 1.0);\r\n\r\nvoid main(void) {\r\n    gl_Position = vec4((aVertexPosition / projectionVector) + center, 0.0, 1.0);\r\n    vTextureCoord = aTextureCoord;\r\n    vColor = aColor;\r\n    vTexIndex = aTexIndex;\r\n}";
+            EgretShaderLib.texture_batch_frag = "precision mediump float;\r\nvarying vec2 vTextureCoord;\r\nvarying vec4 vColor;\r\nvarying float vTexIndex;\r\nuniform sampler2D uSampler0;\r\nuniform sampler2D uSampler1;\r\nuniform sampler2D uSampler2;\r\nuniform sampler2D uSampler3;\r\nuniform sampler2D uSampler4;\r\nuniform sampler2D uSampler5;\r\nuniform sampler2D uSampler6;\r\nuniform sampler2D uSampler7;\r\n\r\nvoid main(void) {\r\n    vec4 texColor;\r\n    if (vTexIndex < 0.5) { texColor = texture2D(uSampler0, vTextureCoord); }\r\n    else if (vTexIndex < 1.5) { texColor = texture2D(uSampler1, vTextureCoord); }\r\n    else if (vTexIndex < 2.5) { texColor = texture2D(uSampler2, vTextureCoord); }\r\n    else if (vTexIndex < 3.5) { texColor = texture2D(uSampler3, vTextureCoord); }\r\n    else if (vTexIndex < 4.5) { texColor = texture2D(uSampler4, vTextureCoord); }\r\n    else if (vTexIndex < 5.5) { texColor = texture2D(uSampler5, vTextureCoord); }\r\n    else if (vTexIndex < 6.5) { texColor = texture2D(uSampler6, vTextureCoord); }\r\n    else { texColor = texture2D(uSampler7, vTextureCoord); }\r\n    gl_FragColor = texColor * vColor;\r\n}";
             /*
             "precision lowp float;
             varying vec2 vTextureCoord;
@@ -10771,7 +10878,10 @@ var egret;
                 egret.Capabilities._supportedCompressedTexture = {
                     pvrtc: false,
                     astc: false,
-                    etc1: false
+                    etc1: false,
+                    etc2: false,
+                    s3tc: false,
+                    bptc: false
                 };
                 // 启动异步初始化
                 this._initPromise = this.initWebGPU();
@@ -10786,7 +10896,7 @@ var egret;
             // ===================== 初始化 =====================
             WebGPURenderContext.prototype.initWebGPU = function () {
                 return __awaiter(this, void 0, void 0, function () {
-                    var adapter, requiredFeatures, _a, e_1;
+                    var adapter, requiredFeatures, _a, hasETC2, hasBC, e_1;
                     var _this = this;
                     return __generator(this, function (_b) {
                         switch (_b.label) {
@@ -10811,6 +10921,9 @@ var egret;
                                     if (adapter.features.has('texture-compression-etc2')) {
                                         requiredFeatures.push('texture-compression-etc2');
                                     }
+                                    if (adapter.features.has('texture-compression-bc')) {
+                                        requiredFeatures.push('texture-compression-bc');
+                                    }
                                 }
                                 _a = this;
                                 return [4 /*yield*/, adapter.requestDevice(requiredFeatures.length > 0 ? { requiredFeatures: requiredFeatures } : undefined)];
@@ -10819,11 +10932,15 @@ var egret;
                                 if (!this.device) {
                                     throw new Error('Failed to create WebGPU device');
                                 }
-                                // 按设备实际支持的压缩纹理特性同步Capabilities（WebGPU原生支持ASTC与ETC2/ETC1，不支持PVRTC）
+                                hasETC2 = !!(this.device.features && this.device.features.has('texture-compression-etc2'));
+                                hasBC = !!(this.device.features && this.device.features.has('texture-compression-bc'));
                                 egret.Capabilities._supportedCompressedTexture = {
                                     pvrtc: false,
                                     astc: !!(this.device.features && this.device.features.has('texture-compression-astc')),
-                                    etc1: !!(this.device.features && this.device.features.has('texture-compression-etc2'))
+                                    etc1: hasETC2,
+                                    etc2: hasETC2,
+                                    s3tc: hasBC,
+                                    bptc: hasBC
                                 };
                                 // 设备代数递增并清理上一代device绑定的缓存
                                 this.deviceEpoch++;
@@ -11983,6 +12100,17 @@ var egret;
                         return { format: 'etc2-rgb8unorm', feature: 'texture-compression-etc2', blockWidth: 4, blockHeight: 4, bytesPerBlock: 8 };
                     case 0x9278: // COMPRESSED_RGBA8_ETC2_EAC
                         return { format: 'etc2-rgba8unorm', feature: 'texture-compression-etc2', blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 };
+                    case 0x83F0: // COMPRESSED_RGB_S3TC_DXT1_EXT
+                    case 0x83F1: // COMPRESSED_RGBA_S3TC_DXT1_EXT
+                        return { format: 'bc1-rgba-unorm', feature: 'texture-compression-bc', blockWidth: 4, blockHeight: 4, bytesPerBlock: 8 };
+                    case 0x83F2: // COMPRESSED_RGBA_S3TC_DXT3_EXT
+                        return { format: 'bc2-rgba-unorm', feature: 'texture-compression-bc', blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 };
+                    case 0x83F3: // COMPRESSED_RGBA_S3TC_DXT5_EXT
+                        return { format: 'bc3-rgba-unorm', feature: 'texture-compression-bc', blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 };
+                    case 0x8E8C: // COMPRESSED_RGBA_BPTC_UNORM_EXT (BC7)
+                        return { format: 'bc7-rgba-unorm', feature: 'texture-compression-bc', blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 };
+                    case 0x8E8D: // COMPRESSED_SRGB_ALPHA_BPTC_UNORM_EXT (BC7 sRGB)
+                        return { format: 'bc7-rgba-unorm-srgb', feature: 'texture-compression-bc', blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 };
                     case 0x93B0: return { format: 'astc-4x4-unorm', feature: 'texture-compression-astc', blockWidth: 4, blockHeight: 4, bytesPerBlock: 16 };
                     case 0x93B1: return { format: 'astc-5x4-unorm', feature: 'texture-compression-astc', blockWidth: 5, blockHeight: 4, bytesPerBlock: 16 };
                     case 0x93B2: return { format: 'astc-5x5-unorm', feature: 'texture-compression-astc', blockWidth: 5, blockHeight: 5, bytesPerBlock: 16 };
@@ -14077,16 +14205,16 @@ var egret;
                 if (smoothing === void 0) { smoothing = true; }
                 if (filter || (texture && texture[egret.etc_alpha_mask])) {
                     // 有滤镜或ETC Alpha Mask的情况下不合批
-                    var data_1 = this.drawData[this.drawDataLen] || {};
-                    data_1.type = 0 /* TEXTURE */;
-                    data_1.texture = texture;
-                    data_1.textureCount = 1;
-                    data_1.smoothing = smoothing;
-                    data_1.filter = filter || null;
-                    data_1.count = count;
-                    data_1.textureWidth = textureWidth;
-                    data_1.textureHeight = textureHeight;
-                    this.drawData[this.drawDataLen] = data_1;
+                    var data_2 = this.drawData[this.drawDataLen] || {};
+                    data_2.type = 0 /* TEXTURE */;
+                    data_2.texture = texture;
+                    data_2.textureCount = 1;
+                    data_2.smoothing = smoothing;
+                    data_2.filter = filter || null;
+                    data_2.count = count;
+                    data_2.textureWidth = textureWidth;
+                    data_2.textureHeight = textureHeight;
+                    this.drawData[this.drawDataLen] = data_2;
                     this.drawDataLen++;
                     return 0;
                 }
