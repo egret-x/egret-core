@@ -77,13 +77,12 @@ namespace egret.web {
 
             this.nestLevel--;
             if (this.nestLevel === 0) {
-                // 最大缓存6个渲染缓冲
+                // 最大缓存6个渲染缓冲，超出部分直接销毁释放显存（避免调用resize(0,0)向下一帧注入残留指令）
                 if (gpuRenderBufferPool.length > 6) {
+                    for (let i = 6; i < gpuRenderBufferPool.length; i++) {
+                        gpuRenderBufferPool[i].destroy();
+                    }
                     gpuRenderBufferPool.length = 6;
-                }
-                let length = gpuRenderBufferPool.length;
-                for (let i = 0; i < length; i++) {
-                    gpuRenderBufferPool[i].resize(0, 0);
                 }
             }
             return drawCall;
@@ -333,7 +332,7 @@ namespace egret.web {
                     buffer.context.setGlobalCompositeOperation(defaultCompositeOp);
                 }
             }
-            gpuRenderBufferPool.push(displayBuffer);
+            buffer.context.deferReleaseBuffer(displayBuffer);
             return drawCalls;
         }
 
@@ -427,15 +426,14 @@ namespace egret.web {
                     drawCalls += this.drawDisplayObject(mask, maskBuffer, 0, 0);
                     maskBuffer.context.popBuffer();
                     displayBuffer.context.setGlobalCompositeOperation("destination-in");
-                    displayBuffer.setTransform(1, 0, 0, -1, 0, maskBuffer.height);
+                    displayBuffer.setTransform(1, 0, 0, 1, 0, 0);
                     let maskBufferWidth = maskBuffer.rootRenderTarget.width;
                     let maskBufferHeight = maskBuffer.rootRenderTarget.height;
                     displayBuffer.context.drawTexture(maskBuffer.rootRenderTarget.texture, 0, 0, maskBufferWidth, maskBufferHeight,
                         0, 0, maskBufferWidth, maskBufferHeight, maskBufferWidth, maskBufferHeight);
-                    displayBuffer.setTransform(1, 0, 0, 1, 0, 0);
                     displayBuffer.context.setGlobalCompositeOperation("source-over");
                     maskBuffer.setTransform(1, 0, 0, 1, 0, 0);
-                    gpuRenderBufferPool.push(maskBuffer);
+                    buffer.context.deferReleaseBuffer(maskBuffer);
                 }
 
                 displayBuffer.context.setGlobalCompositeOperation(defaultCompositeOp);
@@ -457,7 +455,7 @@ namespace egret.web {
                     savedMatrix.d = curMatrix.d;
                     savedMatrix.tx = curMatrix.tx;
                     savedMatrix.ty = curMatrix.ty;
-                    curMatrix.append(1, 0, 0, -1, offsetX + displayBoundsX, offsetY + displayBoundsY + displayBuffer.height);
+                    curMatrix.append(1, 0, 0, 1, offsetX + displayBoundsX, offsetY + displayBoundsY);
                     let displayBufferWidth = displayBuffer.rootRenderTarget.width;
                     let displayBufferHeight = displayBuffer.rootRenderTarget.height;
                     buffer.context.drawTexture(displayBuffer.rootRenderTarget.texture, 0, 0, displayBufferWidth, displayBufferHeight,
@@ -477,7 +475,7 @@ namespace egret.web {
                     matrix.ty = savedMatrix.ty;
                     Matrix.release(savedMatrix);
                 }
-                gpuRenderBufferPool.push(displayBuffer);
+                buffer.context.deferReleaseBuffer(displayBuffer);
                 return drawCalls;
             }
         }
@@ -538,7 +536,7 @@ namespace egret.web {
                     minY = (y0 < y2 ? y0 : y2);
                     maxY = (y1 > y3 ? y1 : y3);
                 }
-                context.enableScissor(minX, -maxY + buffer.height, maxX - minX, maxY - minY);
+                context.enableScissor(minX, minY, maxX - minX, maxY - minY);
                 scissor = true;
             }
             drawCalls += this.drawDisplayObject(displayObject, buffer, offsetX, offsetY);
@@ -974,16 +972,7 @@ namespace egret.web {
          * @private
          */
         private createRenderBuffer(width: number, height: number): WebGPURenderBuffer {
-            let buffer = gpuRenderBufferPool.pop();
-            if (buffer) {
-                buffer.resize(width, height);
-                buffer.setTransform(1, 0, 0, 1, 0, 0);
-            }
-            else {
-                buffer = new WebGPURenderBuffer(width, height);
-                buffer.$computeDrawCall = false;
-            }
-            return buffer;
+            return WebGPURenderBuffer.create(width, height);
         }
 
         public renderClear(): void {

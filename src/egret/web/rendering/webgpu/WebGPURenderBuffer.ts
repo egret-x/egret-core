@@ -177,15 +177,15 @@ namespace egret.web {
 
          public resize(width: number, height: number, useMaxSize?: boolean): void {
              
-             width = width || 1;
-             height = height || 1;
+             width = Math.ceil(width) || 1;
+             height = Math.ceil(height) || 1;
 
              this.context.pushBuffer(this);
 
              if (width != this.rootRenderTarget.width || height != this.rootRenderTarget.height) {
-                 this.context.drawCmdManager.pushResize(this, width, height);
-                 // 重要修复：调用 rootRenderTarget.resize() 而不是直接修改宽高
-                 // 这样才能正确销毁和重建纹理
+                 if (this.root) {
+                     this.context.drawCmdManager.pushResize(this, width, height);
+                 }
                  this.rootRenderTarget.resize(width, height);
              }
 
@@ -358,6 +358,7 @@ namespace egret.web {
                 matrix.tx = 0;
                 matrix.ty = 0;
                 buffer.globalAlpha = 1;
+                buffer.globalTintColor = 0xFFFFFF;
                 buffer.$offsetX = 0;
                 buffer.$offsetY = 0;
                 // 重置stencil/scissor状态

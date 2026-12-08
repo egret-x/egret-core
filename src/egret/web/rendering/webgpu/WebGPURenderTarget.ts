@@ -103,6 +103,11 @@ namespace egret.web {
            * 调整渲染目标大小
            */
           public resize(width: number, height: number): void {
+              width = Math.max(Math.ceil(width) || 1, 1);
+              height = Math.max(Math.ceil(height) || 1, 1);
+              if (this.texture && this.width === width && this.height === height) {
+                  return;
+              }
               this._resize(width, height);
               // 销毁旧纹理 - 使用延迟销毁避免WebGPU错误
               const context = WebGPURenderContext.getInstance();
@@ -121,6 +126,11 @@ namespace egret.web {
                   
                   // depthStencil纹理也使用延迟销毁
                   context.deleteGPUTexture(dsTexture);
+              }
+
+              // 离屏RenderTarget立即重建纹理，确保后续pushDrawTexture拿到的texture不为null
+              if (this.useFrameBuffer) {
+                  this.initFrameBuffer();
               }
               
               // 关键修复：如果原来启用了stencil，立即创建新的匹配尺寸的depthStencil纹理

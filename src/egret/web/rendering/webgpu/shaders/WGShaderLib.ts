@@ -91,9 +91,7 @@ var uTexture: texture_2d<f32>;
 
 @fragment
 fn main(input: FragmentInput) -> @location(0) vec4<f32> {
-    // WebGPU 纹理坐标原点在左上，需要翻转 V 坐标
-    let uv = vec2<f32>(input.vTextureCoord.x, 1.0 - input.vTextureCoord.y);
-    return textureSample(uTexture, uSampler, uv) * input.vColor;
+    return textureSample(uTexture, uSampler, input.vTextureCoord) * input.vColor;
 }`;
 
 		// ===== 纯色片段着色器（矩形/遮罩）=====
@@ -142,6 +140,7 @@ var uTexture: texture_2d<f32>;
 
 @fragment
 fn main(input: FragmentInput) -> @location(0) vec4<f32> {
+    let baseUv = input.vTextureCoord;
     let sampleRadius = 5;
     let samples = sampleRadius * 2 + 1;
     var blurUv = bu.blur / bu.uTextureSize;
@@ -150,8 +149,8 @@ fn main(input: FragmentInput) -> @location(0) vec4<f32> {
     blurUv = blurUv / f32(sampleRadius);
 
     for (var i = -sampleRadius; i <= sampleRadius; i = i + 1) {
-        uv.x = input.vTextureCoord.x + f32(i) * blurUv.x;
-        uv.y = input.vTextureCoord.y + f32(i) * blurUv.y;
+        uv.x = baseUv.x + f32(i) * blurUv.x;
+        uv.y = baseUv.y + f32(i) * blurUv.y;
         color = color + textureSample(uTexture, uSampler, uv);
     }
 
@@ -238,10 +237,11 @@ fn random(scale: vec2<f32>, fragCoord: vec2<f32>) -> f32 {
 
 @fragment
 fn main(input: FragmentInput, @builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {
+    let baseUv = input.vTextureCoord;
     let px = vec2<f32>(1.0 / gu.uTextureSize.x, 1.0 / gu.uTextureSize.y);
     let linearSamplingTimes = 7.0;
     let circleSamplingTimes = 12.0;
-    var ownColor = textureSample(uTexture, uSampler, input.vTextureCoord);
+    var ownColor = textureSample(uTexture, uSampler, baseUv);
     var curColor: vec4<f32>;
     var totalAlpha = 0.0;
     var maxTotalAlpha = 0.0;
@@ -267,11 +267,11 @@ fn main(input: FragmentInput, @builtin(position) fragCoord: vec4<f32>) -> @locat
         for (var i = 1.0; i <= linearSamplingTimes; i = i + 1.0) {
             curDistanceX = i * stepX * cosAngle;
             curDistanceY = i * stepY * sinAngle;
-            let sampleX = input.vTextureCoord.x + curDistanceX - offsetX;
-            let sampleY = input.vTextureCoord.y + curDistanceY + offsetY;
+            let sampleX = baseUv.x + curDistanceX - offsetX;
+            let sampleY = baseUv.y + curDistanceY - offsetY;
             let sampleCoord = clamp(vec2<f32>(sampleX, sampleY), vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
             curColor = textureSample(uTexture, uSampler, sampleCoord);
-            let inBounds = f32(sampleX >= 0.0 && sampleY <= 1.0);
+            let inBounds = f32(sampleX >= 0.0 && sampleX <= 1.0 && sampleY >= 0.0 && sampleY <= 1.0);
             totalAlpha = totalAlpha + (linearSamplingTimes - i) * curColor.a * inBounds;
             maxTotalAlpha = maxTotalAlpha + (linearSamplingTimes - i);
         }
@@ -313,8 +313,7 @@ var uTextureAlphaMask: texture_2d<f32>;
 
 @fragment
 fn main(input: FragmentInput) -> @location(0) vec4<f32> {
-     // WebGPU 纹理坐标原点在左上，需要翻转 V 坐标
-     let uv = vec2<f32>(input.vTextureCoord.x, 1.0 - input.vTextureCoord.y);
+     let uv = input.vTextureCoord;
      let alpha = textureSample(uTextureAlphaMask, uSamplerAlphaMask, uv).r;
      if (alpha < 0.0039) {
          discard;
@@ -351,8 +350,7 @@ var uTextureAlphaMask: texture_2d<f32>;
 
 @fragment
 fn main(input: FragmentInput) -> @location(0) vec4<f32> {
-     // WebGPU 纹理坐标原点在左上，需要翻转 V 坐标
-     let uv = vec2<f32>(input.vTextureCoord.x, 1.0 - input.vTextureCoord.y);
+     let uv = input.vTextureCoord;
      let alpha = textureSample(uTextureAlphaMask, uSamplerAlphaMask, uv).r;
      if (alpha < 0.0039) {
          discard;

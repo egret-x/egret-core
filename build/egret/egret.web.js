@@ -10446,13 +10446,13 @@ var egret;
             });
             // ===== resize =====
             WebGPURenderBuffer.prototype.resize = function (width, height, useMaxSize) {
-                width = width || 1;
-                height = height || 1;
+                width = Math.ceil(width) || 1;
+                height = Math.ceil(height) || 1;
                 this.context.pushBuffer(this);
                 if (width != this.rootRenderTarget.width || height != this.rootRenderTarget.height) {
-                    this.context.drawCmdManager.pushResize(this, width, height);
-                    // 重要修复：调用 rootRenderTarget.resize() 而不是直接修改宽高
-                    // 这样才能正确销毁和重建纹理
+                    if (this.root) {
+                        this.context.drawCmdManager.pushResize(this, width, height);
+                    }
                     this.rootRenderTarget.resize(width, height);
                 }
                 if (this.root) {
@@ -10601,6 +10601,7 @@ var egret;
                     matrix.tx = 0;
                     matrix.ty = 0;
                     buffer.globalAlpha = 1;
+                    buffer.globalTintColor = 0xFFFFFF;
                     buffer.$offsetX = 0;
                     buffer.$offsetY = 0;
                     // 重置stencil/scissor状态
@@ -10675,8 +10676,11 @@ var egret;
                 this.vertexGPUBuffer = null;
                 this.indexGPUBuffer = null;
                 this.uniformBuffer = null;
-                // ===== 滤镜专用uniform缓冲 =====
+                // ===== 滤镜专用uniform缓冲（按256字节对齐分槽，避免同帧多滤镜互相覆写） =====
                 this.filterUniformBuffer = null;
+                this.filterUniformSlot = 0;
+                this.tempBuffersToDestroy = [];
+                this.pendingReleaseBuffers = [];
                 // ===== 管线与着色器 =====
                 this.pipelineCache = {};
                 this.shaderModuleCache = {};
@@ -10736,6 +10740,12 @@ var egret;
                 this.drawCmdManager = new web.WebGPUDrawCmdManager();
                 this.vao = new web.WebGPUVertexArrayObject();
                 this.setGlobalCompositeOperation("source-over");
+                // WebGPU模式下同步初始化压缩纹理能力，避免Capabilities.supportedCompressedTexture误触发WebGLRenderContext初始化
+                egret.Capabilities._supportedCompressedTexture = {
+                    pvrtc: false,
+                    astc: false,
+                    etc1: false
+                };
                 // 启动异步初始化
                 this._initPromise = this.initWebGPU();
             }
@@ -10856,9 +10866,9 @@ var egret;
                     size: 256,
                     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
                 });
-                // 滤镜专用uniform buffer
+                // 滤镜专用分槽uniform buffer（256字节 * 64槽 = 16KB）
                 this.filterUniformBuffer = this.device.createBuffer({
-                    size: WebGPURenderContext.FILTER_UNIFORM_SIZE,
+                    size: WebGPURenderContext.FILTER_UNIFORM_STRIDE * WebGPURenderContext.FILTER_UNIFORM_MAX_SLOTS,
                     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
                 });
             };
@@ -11247,17 +11257,32 @@ var egret;
                 return pipeline;
             };
             /**
-             * 填充filter uniform buffer并返回对应的bind group
+             * 填充filter uniform buffer并返回对应的bind group（每个filter使用独立256字节槽位）
              */
             WebGPURenderContext.prototype.createFilterBindGroup = function (filter, textureWidth, textureHeight) {
                 var uniformData = this.buildFilterUniformData(filter, textureWidth, textureHeight);
                 if (!uniformData)
                     return null;
-                this.device.queue.writeBuffer(this.filterUniformBuffer, 0, uniformData);
+                var buffer = this.filterUniformBuffer;
+                var offset = 0;
+                if (this.filterUniformSlot < WebGPURenderContext.FILTER_UNIFORM_MAX_SLOTS) {
+                    offset = this.filterUniformSlot * WebGPURenderContext.FILTER_UNIFORM_STRIDE;
+                    this.filterUniformSlot++;
+                    this.device.queue.writeBuffer(buffer, offset, uniformData);
+                }
+                else {
+                    // 超出单帧槽位上限时创建临时uniform buffer，下帧销毁
+                    buffer = this.device.createBuffer({
+                        size: Math.max(256, (uniformData.byteLength + 3) & ~3),
+                        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+                    });
+                    this.device.queue.writeBuffer(buffer, 0, uniformData);
+                    this.tempBuffersToDestroy.push(buffer);
+                }
                 return this.device.createBindGroup({
                     layout: this.bindGroupLayoutCache['filter'],
                     entries: [
-                        { binding: 0, resource: { buffer: this.filterUniformBuffer, size: uniformData.byteLength } },
+                        { binding: 0, resource: { buffer: buffer, offset: offset, size: uniformData.byteLength } },
                     ]
                 });
             };
@@ -11277,10 +11302,10 @@ var egret;
                         }
                     }
                     if (colorAdd) {
-                        data[16] = colorAdd[0];
-                        data[17] = colorAdd[1];
-                        data[18] = colorAdd[2];
-                        data[19] = colorAdd[3];
+                        data[16] = colorAdd.x !== undefined ? colorAdd.x : (colorAdd[0] || 0);
+                        data[17] = colorAdd.y !== undefined ? colorAdd.y : (colorAdd[1] || 0);
+                        data[18] = colorAdd.z !== undefined ? colorAdd.z : (colorAdd[2] || 0);
+                        data[19] = colorAdd.w !== undefined ? colorAdd.w : (colorAdd[3] || 0);
                     }
                     return data;
                 }
@@ -11297,45 +11322,6 @@ var egret;
                     return data;
                 }
                 else if (filter.type === "glow") {
-                    // GlowUniforms: dist(1) + angle(1) + padding(2) + color(4) + alpha(1) + blurX(1) + blurY(1) + strength(1) + inner(1) + knockout(1) + hideObject(1) + padding(1) + uTextureSize(2) + padding(2) = 64 bytes
-                    var data = new Float32Array(16);
-                    var u = filter.$uniforms;
-                    data[0] = (u.dist || 0) * filterScale;
-                    data[1] = u.angle || 0;
-                    // data[2], data[3] = padding
-                    if (u.color) {
-                        data[4] = u.color[0] || 0;
-                        data[5] = u.color[1] || 0;
-                        data[6] = u.color[2] || 0;
-                        data[7] = u.color[3] || 0;
-                    }
-                    data[8] = u.alpha !== undefined ? u.alpha : 1;
-                    data[9] = (u.blurX || 0) * filterScale;
-                    data[10] = (u.blurY || 0) * filterScale;
-                    data[11] = u.strength || 0;
-                    data[12] = u.inner || 0;
-                    data[13] = u.knockout || 0;
-                    data[14] = u.hideObject || 0;
-                    // data[15] = padding
-                    // We need a second vec4 for uTextureSize + padding
-                    // But we only have 16 floats (64 bytes). Let's extend to 20 floats (80 bytes)
-                    // Actually the struct needs uTextureSize at offset 48+. Let me recalculate.
-                    // The WGSL struct:
-                    //   dist: f32           [0]
-                    //   angle: f32          [4]
-                    //   padding0: vec2<f32> [8]
-                    //   color: vec4<f32>    [16]
-                    //   alpha: f32          [32]
-                    //   blurX: f32          [36]
-                    //   blurY: f32          [40]
-                    //   strength: f32       [44]
-                    //   inner: f32          [48]
-                    //   knockout: f32       [52]
-                    //   hideObject: f32     [56]
-                    //   padding1: f32       [60]
-                    //   uTextureSize: vec2  [64]
-                    //   padding2: vec2      [72]
-                    // Total = 80 bytes = 20 floats
                     return this.buildGlowUniformData(filter, textureWidth, textureHeight, filterScale);
                 }
                 return null;
@@ -11343,13 +11329,14 @@ var egret;
             WebGPURenderContext.prototype.buildGlowUniformData = function (filter, textureWidth, textureHeight, filterScale) {
                 var data = new Float32Array(20); // 80 bytes
                 var u = filter.$uniforms;
+                var c = u.color;
                 data[0] = (u.dist || 0) * filterScale; // dist
                 data[1] = u.angle || 0; // angle
                 // data[2], data[3] = padding0
-                data[4] = u.color ? (u.color[0] || 0) : 0; // color.r
-                data[5] = u.color ? (u.color[1] || 0) : 0; // color.g
-                data[6] = u.color ? (u.color[2] || 0) : 0; // color.b
-                data[7] = u.color ? (u.color[3] || 0) : 0; // color.a
+                data[4] = c ? (c.x !== undefined ? c.x : (c[0] || 0)) : 0; // color.r
+                data[5] = c ? (c.y !== undefined ? c.y : (c[1] || 0)) : 0; // color.g
+                data[6] = c ? (c.z !== undefined ? c.z : (c[2] || 0)) : 0; // color.b
+                data[7] = c ? (c.w !== undefined ? c.w : (c[3] || 0)) : 0; // color.a
                 data[8] = u.alpha !== undefined ? u.alpha : 1; // alpha
                 data[9] = (u.blurX || 0) * filterScale; // blurX
                 data[10] = (u.blurY || 0) * filterScale; // blurY
@@ -11512,35 +11499,23 @@ var egret;
                     return;
                 }
                 var gpuTexture;
-                var offsetX;
-                var offsetY;
-                var needRestoreTransform = false;
-                if (image["gpuTexture"]) {
-                    // render target 纹理：需要坐标翻转
-                    gpuTexture = image["gpuTexture"];
-                    buffer.saveTransform();
-                    offsetX = buffer.$offsetX;
-                    offsetY = buffer.$offsetY;
-                    buffer.useOffset();
-                    buffer.transform(1, 0, 0, -1, 0, destHeight + destY * 2);
-                    needRestoreTransform = true;
+                if (image["texture"] || (image.source && image.source["texture"])) {
+                    // RenderTarget 纹理（RenderTexture / cacheAsBitmap）
+                    gpuTexture = image["texture"] || image.source["texture"];
                 }
-                else if (!image.source && !image["gpuTexture"]) {
+                else if (image["gpuTexture"]) {
+                    gpuTexture = image["gpuTexture"];
+                }
+                else if (!image.source) {
                     return;
                 }
                 else {
-                    // 普通图片纹理：getGPUTexture会处理加载
                     gpuTexture = this.getGPUTexture(image);
                 }
                 if (!gpuTexture) {
                     return;
                 }
                 this.drawTexture(gpuTexture, sourceX, sourceY, sourceWidth, sourceHeight, destX, destY, destWidth, destHeight, imageSourceWidth, imageSourceHeight, undefined, undefined, undefined, undefined, rotated, smoothing);
-                if (needRestoreTransform) {
-                    buffer.$offsetX = offsetX;
-                    buffer.$offsetY = offsetY;
-                    buffer.restoreTransform();
-                }
             };
             WebGPURenderContext.prototype.drawMesh = function (image, sourceX, sourceY, sourceWidth, sourceHeight, destX, destY, destWidth, destHeight, imageSourceWidth, imageSourceHeight, meshUVs, meshVertices, meshIndices, bounds, rotated, smoothing) {
                 var buffer = this.currentBuffer;
@@ -11548,35 +11523,23 @@ var egret;
                     return;
                 }
                 var gpuTexture;
-                var offsetX;
-                var offsetY;
-                var needRestoreTransform = false;
-                if (image["gpuTexture"]) {
-                    // render target 纹理：需要坐标翻转
-                    gpuTexture = image["gpuTexture"];
-                    buffer.saveTransform();
-                    offsetX = buffer.$offsetX;
-                    offsetY = buffer.$offsetY;
-                    buffer.useOffset();
-                    buffer.transform(1, 0, 0, -1, 0, destHeight + destY * 2);
-                    needRestoreTransform = true;
+                if (image["texture"] || (image.source && image.source["texture"])) {
+                    // RenderTarget 纹理（RenderTexture / cacheAsBitmap）
+                    gpuTexture = image["texture"] || image.source["texture"];
                 }
-                else if (!image.source && !image["gpuTexture"]) {
+                else if (image["gpuTexture"]) {
+                    gpuTexture = image["gpuTexture"];
+                }
+                else if (!image.source) {
                     return;
                 }
                 else {
-                    // 普通图片纹理：getGPUTexture会处理加载
                     gpuTexture = this.getGPUTexture(image);
                 }
                 if (!gpuTexture) {
                     return;
                 }
                 this.drawTexture(gpuTexture, sourceX, sourceY, sourceWidth, sourceHeight, destX, destY, destWidth, destHeight, imageSourceWidth, imageSourceHeight, meshUVs, meshVertices, meshIndices, bounds, rotated, smoothing);
-                if (needRestoreTransform) {
-                    buffer.$offsetX = offsetX;
-                    buffer.$offsetY = offsetY;
-                    buffer.restoreTransform();
-                }
             };
             WebGPURenderContext.prototype.drawTexture = function (texture, sourceX, sourceY, sourceWidth, sourceHeight, destX, destY, destWidth, destHeight, textureWidth, textureHeight, meshUVs, meshVertices, meshIndices, bounds, rotated, smoothing) {
                 var buffer = this.currentBuffer;
@@ -11718,24 +11681,21 @@ var egret;
                 });
                 // 标记纹理为预乘alpha，与WebGL行为保持一致
                 texture[egret.UNPACK_PREMULTIPLY_ALPHA_WEBGL] = true;
-                // HTMLImageElement 和 HTMLCanvasElement 都需要确保已加载
-                if (source instanceof HTMLCanvasElement) {
-                    this.device.queue.copyExternalImageToTexture({ source: source }, { texture: texture, premultipliedAlpha: true }, { width: width, height: height });
-                }
-                else if (source instanceof HTMLImageElement) {
-                    // 对于 HTMLImageElement，必须等待图片完全加载
+                // HTMLImageElement 需要确保已加载，其余外部图像源（HTMLCanvasElement / ImageBitmap / OffscreenCanvas 等）直接上传
+                if (source instanceof HTMLImageElement) {
                     if (source.complete && source.naturalWidth > 0 && source.naturalHeight > 0) {
-                        // 图片已加载
                         this.device.queue.copyExternalImageToTexture({ source: source }, { texture: texture, premultipliedAlpha: true }, { width: width, height: height });
                     }
                     else {
-                        // 图片还在加载，等待加载完成
                         var onLoadHandler_1 = function () {
                             _this.device.queue.copyExternalImageToTexture({ source: source }, { texture: texture, premultipliedAlpha: true }, { width: width, height: height });
                             source.removeEventListener('load', onLoadHandler_1);
                         };
                         source.addEventListener('load', onLoadHandler_1);
                     }
+                }
+                else {
+                    this.device.queue.copyExternalImageToTexture({ source: source }, { texture: texture, premultipliedAlpha: true }, { width: width, height: height });
                 }
                 return texture;
             };
@@ -11830,6 +11790,28 @@ var egret;
                     }
                 }
                 this.texturesToDestroy.length = 0;
+                for (var i = 0; i < this.tempBuffersToDestroy.length; i++) {
+                    try {
+                        this.tempBuffersToDestroy[i].destroy();
+                    }
+                    catch (e) {
+                    }
+                }
+                this.tempBuffersToDestroy.length = 0;
+            };
+            /**
+             * 延迟回收离屏RenderBuffer，待本帧GPU命令提交后再放回对象池
+             */
+            WebGPURenderContext.prototype.deferReleaseBuffer = function (buffer) {
+                if (buffer && this.pendingReleaseBuffers.indexOf(buffer) === -1) {
+                    this.pendingReleaseBuffers.push(buffer);
+                }
+            };
+            WebGPURenderContext.prototype.flushReleaseBuffers = function () {
+                for (var i = 0; i < this.pendingReleaseBuffers.length; i++) {
+                    web.WebGPURenderBuffer.release(this.pendingReleaseBuffers[i]);
+                }
+                this.pendingReleaseBuffers.length = 0;
             };
             Object.defineProperty(WebGPURenderContext.prototype, "useStencil", {
                 // ===================== 核心绘制执行 =====================
@@ -11898,8 +11880,9 @@ var egret;
                 if (this.drawCmdManager.drawDataLen == 0 || this.contextLost || !this._initialized) {
                     return;
                 }
-                // 在绘制前先销毁待销毁的纹理
+                // 在绘制前先销毁待销毁的纹理并重置滤镜uniform槽位
                 this.flushDestroyTextures();
+                this.filterUniformSlot = 0;
                 // 确保第一个命令是 ACT_BUFFER
                 if (this.drawCmdManager.drawDataLen > 0) {
                     var firstData = this.drawCmdManager.drawData[0];
@@ -12028,7 +12011,9 @@ var egret;
                             break;
                         }
                         case 0 /* TEXTURE */: {
+                            var indexCount = data.count * 3;
                             if (!renderPassEncoder || !data.texture) {
+                                offset += indexCount;
                                 break;
                             }
                             var filter = data.filter;
@@ -12040,6 +12025,7 @@ var egret;
                                 var pipeline = this.getFilterPipeline(filter, stencil);
                                 if (!pipeline) {
                                     console.warn('getFilterPipeline returned null for filter type:', filter.type, 'stencil:', stencil);
+                                    offset += indexCount;
                                     break;
                                 }
                                 renderPassEncoder.setPipeline(pipeline);
@@ -12085,7 +12071,6 @@ var egret;
                                     renderPassEncoder.setStencilReference(this.activatedBuffer.stencilHandleCount);
                                 }
                             }
-                            var indexCount = data.count * 3;
                             renderPassEncoder.drawIndexed(indexCount, 1, offset);
                             offset += indexCount;
                             if (this.activatedBuffer && this.activatedBuffer.$computeDrawCall) {
@@ -12094,8 +12079,11 @@ var egret;
                             break;
                         }
                         case 1 /* RECT */: {
-                            if (!renderPassEncoder)
+                            var indexCount = data.count * 3;
+                            if (!renderPassEncoder) {
+                                offset += indexCount;
                                 break;
+                            }
                             // 所有RenderPass现在都有depthStencil attachment，所以总是使用stencil变体的Pipeline
                             var stencil = true;
                             var pipeline = this.getPrimitivePipeline(this.currentBlendMode, stencil);
@@ -12108,7 +12096,6 @@ var egret;
                             if (stencil) {
                                 renderPassEncoder.setStencilReference(this.activatedBuffer.stencilHandleCount);
                             }
-                            var indexCount = data.count * 3;
                             renderPassEncoder.drawIndexed(indexCount, 1, offset);
                             offset += indexCount;
                             if (this.activatedBuffer && this.activatedBuffer.$computeDrawCall) {
@@ -12211,7 +12198,7 @@ var egret;
                                 if (renderPassEncoder) {
                                     renderPassEncoder.end();
                                 }
-                                renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'clear');
+                                renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'clear', true);
                                 // beginRenderPass总是附加depthStencil
                                 currentRenderPassHasDepthStencil = true;
                             }
@@ -12268,6 +12255,7 @@ var egret;
                 this.device.queue.submit([commandEncoder.finish()]);
                 this.drawCmdManager.clear();
                 this.vao.clear();
+                this.flushReleaseBuffers();
             };
             // ===================== 滤镜支持 =====================
             WebGPURenderContext.prototype.drawTargetWidthFilters = function (filters, input) {
@@ -12283,7 +12271,7 @@ var egret;
                         output.globalAlpha = 1;
                         this.drawToRenderTarget(filter_2, input, output);
                         if (input != originInput) {
-                            web.WebGPURenderBuffer.release(input);
+                            this.deferReleaseBuffer(input);
                         }
                         input = output;
                     }
@@ -12291,7 +12279,7 @@ var egret;
                 var filter = filters[filtersLen - 1];
                 this.drawToRenderTarget(filter, input, this.currentBuffer);
                 if (input != originInput) {
-                    web.WebGPURenderBuffer.release(input);
+                    this.deferReleaseBuffer(input);
                 }
             };
             WebGPURenderContext.prototype.drawToRenderTarget = function (filter, input, output) {
@@ -12314,7 +12302,7 @@ var egret;
                         temp.globalAlpha = 1;
                         this.drawToRenderTarget(filter.blurXFilter, input, temp);
                         if (input != originInput) {
-                            web.WebGPURenderBuffer.release(input);
+                            this.deferReleaseBuffer(input);
                         }
                         input = temp;
                         filter = blurYFilter;
@@ -12323,16 +12311,16 @@ var egret;
                         filter = blurXFilter.blurX === 0 ? blurYFilter : blurXFilter;
                     }
                 }
+                input.rootRenderTarget.activate();
                 output.saveTransform();
                 var scale = Math.max(egret.sys.DisplayList.$canvasScaleFactor, 2);
                 output.transform(1 / scale, 0, 0, 1 / scale, 0, 0);
-                output.transform(1, 0, 0, -1, 0, height);
                 output.currentTexture = input.rootRenderTarget.texture;
                 this.vao.cacheArrays(output, 0, 0, width, height, 0, 0, width, height, width, height);
                 output.restoreTransform();
                 this.drawCmdManager.pushDrawTexture(input.rootRenderTarget.texture, 2, filter, width, height);
                 if (input != originInput) {
-                    web.WebGPURenderBuffer.release(input);
+                    this.deferReleaseBuffer(input);
                 }
                 this.popBuffer();
             };
@@ -12364,7 +12352,8 @@ var egret;
                     alpha: { srcFactor: 'zero', dstFactor: 'src-alpha', operation: 'add' }
                 };
             };
-            WebGPURenderContext.FILTER_UNIFORM_SIZE = 512; // 足够容纳最大的filter uniform数据
+            WebGPURenderContext.FILTER_UNIFORM_STRIDE = 256;
+            WebGPURenderContext.FILTER_UNIFORM_MAX_SLOTS = 64;
             // ===== 混合模式映射 =====
             WebGPURenderContext.blendModesForGPU = null;
             return WebGPURenderContext;
@@ -12442,13 +12431,12 @@ var egret;
                 egret.Matrix.release(invert);
                 this.nestLevel--;
                 if (this.nestLevel === 0) {
-                    // 最大缓存6个渲染缓冲
+                    // 最大缓存6个渲染缓冲，超出部分直接销毁释放显存（避免调用resize(0,0)向下一帧注入残留指令）
                     if (web.gpuRenderBufferPool.length > 6) {
+                        for (var i = 6; i < web.gpuRenderBufferPool.length; i++) {
+                            web.gpuRenderBufferPool[i].destroy();
+                        }
                         web.gpuRenderBufferPool.length = 6;
-                    }
-                    var length_14 = web.gpuRenderBufferPool.length;
-                    for (var i = 0; i < length_14; i++) {
-                        web.gpuRenderBufferPool[i].resize(0, 0);
                     }
                 }
                 return drawCall;
@@ -12513,8 +12501,8 @@ var egret;
                     if (displayObject.sortableChildren && displayObject.$sortDirty) {
                         displayObject.sortChildren();
                     }
-                    var length_15 = children.length;
-                    for (var i = 0; i < length_15; i++) {
+                    var length_14 = children.length;
+                    for (var i = 0; i < length_14; i++) {
                         var child = children[i];
                         var offsetX2 = void 0;
                         var offsetY2 = void 0;
@@ -12690,7 +12678,7 @@ var egret;
                         buffer.context.setGlobalCompositeOperation(defaultCompositeOp);
                     }
                 }
-                web.gpuRenderBufferPool.push(displayBuffer);
+                buffer.context.deferReleaseBuffer(displayBuffer);
                 return drawCalls;
             };
             WebGPURenderer.prototype.getRenderCount = function (displayObject) {
@@ -12781,14 +12769,13 @@ var egret;
                         drawCalls += this.drawDisplayObject(mask, maskBuffer, 0, 0);
                         maskBuffer.context.popBuffer();
                         displayBuffer.context.setGlobalCompositeOperation("destination-in");
-                        displayBuffer.setTransform(1, 0, 0, -1, 0, maskBuffer.height);
+                        displayBuffer.setTransform(1, 0, 0, 1, 0, 0);
                         var maskBufferWidth = maskBuffer.rootRenderTarget.width;
                         var maskBufferHeight = maskBuffer.rootRenderTarget.height;
                         displayBuffer.context.drawTexture(maskBuffer.rootRenderTarget.texture, 0, 0, maskBufferWidth, maskBufferHeight, 0, 0, maskBufferWidth, maskBufferHeight, maskBufferWidth, maskBufferHeight);
-                        displayBuffer.setTransform(1, 0, 0, 1, 0, 0);
                         displayBuffer.context.setGlobalCompositeOperation("source-over");
                         maskBuffer.setTransform(1, 0, 0, 1, 0, 0);
-                        web.gpuRenderBufferPool.push(maskBuffer);
+                        buffer.context.deferReleaseBuffer(maskBuffer);
                     }
                     displayBuffer.context.setGlobalCompositeOperation(defaultCompositeOp);
                     displayBuffer.context.popBuffer();
@@ -12808,7 +12795,7 @@ var egret;
                         savedMatrix.d = curMatrix.d;
                         savedMatrix.tx = curMatrix.tx;
                         savedMatrix.ty = curMatrix.ty;
-                        curMatrix.append(1, 0, 0, -1, offsetX + displayBoundsX, offsetY + displayBoundsY + displayBuffer.height);
+                        curMatrix.append(1, 0, 0, 1, offsetX + displayBoundsX, offsetY + displayBoundsY);
                         var displayBufferWidth = displayBuffer.rootRenderTarget.width;
                         var displayBufferHeight = displayBuffer.rootRenderTarget.height;
                         buffer.context.drawTexture(displayBuffer.rootRenderTarget.texture, 0, 0, displayBufferWidth, displayBufferHeight, 0, 0, displayBufferWidth, displayBufferHeight, displayBufferWidth, displayBufferHeight);
@@ -12827,7 +12814,7 @@ var egret;
                         matrix.ty = savedMatrix.ty;
                         egret.Matrix.release(savedMatrix);
                     }
-                    web.gpuRenderBufferPool.push(displayBuffer);
+                    buffer.context.deferReleaseBuffer(displayBuffer);
                     return drawCalls;
                 }
             };
@@ -12902,7 +12889,7 @@ var egret;
                         minY = (y0 < y2 ? y0 : y2);
                         maxY = (y1 > y3 ? y1 : y3);
                     }
-                    context.enableScissor(minX, -maxY + buffer.height, maxX - minX, maxY - minY);
+                    context.enableScissor(minX, minY, maxX - minX, maxY - minY);
                     scissor = true;
                 }
                 drawCalls += this.drawDisplayObject(displayObject, buffer, offsetX, offsetY);
@@ -13311,16 +13298,7 @@ var egret;
              * @private
              */
             WebGPURenderer.prototype.createRenderBuffer = function (width, height) {
-                var buffer = web.gpuRenderBufferPool.pop();
-                if (buffer) {
-                    buffer.resize(width, height);
-                    buffer.setTransform(1, 0, 0, 1, 0, 0);
-                }
-                else {
-                    buffer = new web.WebGPURenderBuffer(width, height);
-                    buffer.$computeDrawCall = false;
-                }
-                return buffer;
+                return web.WebGPURenderBuffer.create(width, height);
             };
             WebGPURenderer.prototype.renderClear = function () {
                 var renderContext = web.WebGPURenderContext.getInstance();
@@ -13602,7 +13580,7 @@ var egret;
             /**
              * 纹理片段着色器
              */
-            WGShaderLib.texture_frag = "struct FragmentInput {\n    @location(0) vTextureCoord: vec2<f32>,\n    @location(1) vColor: vec4<f32>,\n};\n\n@group(0) @binding(1)\nvar uSampler: sampler;\n\n@group(0) @binding(2)\nvar uTexture: texture_2d<f32>;\n\n@fragment\nfn main(input: FragmentInput) -> @location(0) vec4<f32> {\n    // WebGPU \u7EB9\u7406\u5750\u6807\u539F\u70B9\u5728\u5DE6\u4E0A\uFF0C\u9700\u8981\u7FFB\u8F6C V \u5750\u6807\n    let uv = vec2<f32>(input.vTextureCoord.x, 1.0 - input.vTextureCoord.y);\n    return textureSample(uTexture, uSampler, uv) * input.vColor;\n}";
+            WGShaderLib.texture_frag = "struct FragmentInput {\n    @location(0) vTextureCoord: vec2<f32>,\n    @location(1) vColor: vec4<f32>,\n};\n\n@group(0) @binding(1)\nvar uSampler: sampler;\n\n@group(0) @binding(2)\nvar uTexture: texture_2d<f32>;\n\n@fragment\nfn main(input: FragmentInput) -> @location(0) vec4<f32> {\n    return textureSample(uTexture, uSampler, input.vTextureCoord) * input.vColor;\n}";
             // ===== 纯色片段着色器（矩形/遮罩）=====
             /**
              * 纯色片段着色器（用于矩形/遮罩）
@@ -13616,7 +13594,7 @@ var egret;
              * blur片段着色器
              * group(1): binding(0)=uniform(blur: vec2, padding, uTextureSize: vec2, padding)
              */
-            WGShaderLib.blur_frag = "struct FragmentInput {\n    @location(0) vTextureCoord: vec2<f32>,\n    @location(1) vColor: vec4<f32>,\n};\n\nstruct BlurUniforms {\n    blur: vec2<f32>,\n    padding: vec2<f32>,\n    uTextureSize: vec2<f32>,\n    padding2: vec2<f32>,\n};\n\n@group(1) @binding(0)\nvar<uniform> bu: BlurUniforms;\n\n@group(0) @binding(1)\nvar uSampler: sampler;\n\n@group(0) @binding(2)\nvar uTexture: texture_2d<f32>;\n\n@fragment\nfn main(input: FragmentInput) -> @location(0) vec4<f32> {\n    let sampleRadius = 5;\n    let samples = sampleRadius * 2 + 1;\n    var blurUv = bu.blur / bu.uTextureSize;\n    var color = vec4<f32>(0.0, 0.0, 0.0, 0.0);\n    var uv = vec2<f32>(0.0, 0.0);\n    blurUv = blurUv / f32(sampleRadius);\n\n    for (var i = -sampleRadius; i <= sampleRadius; i = i + 1) {\n        uv.x = input.vTextureCoord.x + f32(i) * blurUv.x;\n        uv.y = input.vTextureCoord.y + f32(i) * blurUv.y;\n        color = color + textureSample(uTexture, uSampler, uv);\n    }\n\n    color = color / f32(samples);\n    return color;\n}";
+            WGShaderLib.blur_frag = "struct FragmentInput {\n    @location(0) vTextureCoord: vec2<f32>,\n    @location(1) vColor: vec4<f32>,\n};\n\nstruct BlurUniforms {\n    blur: vec2<f32>,\n    padding: vec2<f32>,\n    uTextureSize: vec2<f32>,\n    padding2: vec2<f32>,\n};\n\n@group(1) @binding(0)\nvar<uniform> bu: BlurUniforms;\n\n@group(0) @binding(1)\nvar uSampler: sampler;\n\n@group(0) @binding(2)\nvar uTexture: texture_2d<f32>;\n\n@fragment\nfn main(input: FragmentInput) -> @location(0) vec4<f32> {\n    let baseUv = input.vTextureCoord;\n    let sampleRadius = 5;\n    let samples = sampleRadius * 2 + 1;\n    var blurUv = bu.blur / bu.uTextureSize;\n    var color = vec4<f32>(0.0, 0.0, 0.0, 0.0);\n    var uv = vec2<f32>(0.0, 0.0);\n    blurUv = blurUv / f32(sampleRadius);\n\n    for (var i = -sampleRadius; i <= sampleRadius; i = i + 1) {\n        uv.x = baseUv.x + f32(i) * blurUv.x;\n        uv.y = baseUv.y + f32(i) * blurUv.y;\n        color = color + textureSample(uTexture, uSampler, uv);\n    }\n\n    color = color / f32(samples);\n    return color;\n}";
             // ===== colorTransform片段着色器 =====
             // group(1) binding(0): ColorMatrix { matrix: mat4x4, colorAdd: vec4 }
             /**
@@ -13631,11 +13609,11 @@ var egret;
              * glow片段着色器
              * group(1): binding(0)=uniform(GlowUniforms)
              */
-            WGShaderLib.glow_frag = "struct FragmentInput {\n    @location(0) vTextureCoord: vec2<f32>,\n    @location(1) vColor: vec4<f32>,\n};\n\nstruct GlowUniforms {\n    dist: f32,\n    angle: f32,\n    padding0: vec2<f32>,\n    color: vec4<f32>,\n    alpha: f32,\n    blurX: f32,\n    blurY: f32,\n    strength: f32,\n    inner: f32,\n    knockout: f32,\n    hideObject: f32,\n    padding1: f32,\n    uTextureSize: vec2<f32>,\n    padding2: vec2<f32>,\n};\n\n@group(1) @binding(0)\nvar<uniform> gu: GlowUniforms;\n\n@group(0) @binding(1)\nvar uSampler: sampler;\n\n@group(0) @binding(2)\nvar uTexture: texture_2d<f32>;\n\nfn random(scale: vec2<f32>, fragCoord: vec2<f32>) -> f32 {\n    return fract(sin(dot(fragCoord, scale)) * 43758.5453);\n}\n\n@fragment\nfn main(input: FragmentInput, @builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {\n    let px = vec2<f32>(1.0 / gu.uTextureSize.x, 1.0 / gu.uTextureSize.y);\n    let linearSamplingTimes = 7.0;\n    let circleSamplingTimes = 12.0;\n    var ownColor = textureSample(uTexture, uSampler, input.vTextureCoord);\n    var curColor: vec4<f32>;\n    var totalAlpha = 0.0;\n    var maxTotalAlpha = 0.0;\n    var curDistanceX = 0.0;\n    var curDistanceY = 0.0;\n    var offsetX = gu.dist * cos(gu.angle) * px.x;\n    var offsetY = gu.dist * sin(gu.angle) * px.y;\n\n    let PI = 3.14159265358979323846264;\n    var cosAngle: f32;\n    var sinAngle: f32;\n    var offset = PI * 2.0 / circleSamplingTimes * random(vec2<f32>(12.9898, 78.233), fragCoord.xy);\n    var stepX = gu.blurX * px.x / linearSamplingTimes;\n    var stepY = gu.blurY * px.y / linearSamplingTimes;\n\n    var a = 0.0;\n    loop {\n        if (a > PI * 2.0) {\n            break;\n        }\n        cosAngle = cos(a + offset);\n        sinAngle = sin(a + offset);\n        for (var i = 1.0; i <= linearSamplingTimes; i = i + 1.0) {\n            curDistanceX = i * stepX * cosAngle;\n            curDistanceY = i * stepY * sinAngle;\n            let sampleX = input.vTextureCoord.x + curDistanceX - offsetX;\n            let sampleY = input.vTextureCoord.y + curDistanceY + offsetY;\n            let sampleCoord = clamp(vec2<f32>(sampleX, sampleY), vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));\n            curColor = textureSample(uTexture, uSampler, sampleCoord);\n            let inBounds = f32(sampleX >= 0.0 && sampleY <= 1.0);\n            totalAlpha = totalAlpha + (linearSamplingTimes - i) * curColor.a * inBounds;\n            maxTotalAlpha = maxTotalAlpha + (linearSamplingTimes - i);\n        }\n        a = a + PI * 2.0 / circleSamplingTimes;\n    }\n\n    ownColor.a = max(ownColor.a, 0.0001);\n    ownColor = vec4<f32>(ownColor.rgb / ownColor.a, ownColor.a);\n\n    let outerGlowAlpha = (totalAlpha / maxTotalAlpha) * gu.strength * gu.alpha * (1.0 - gu.inner) * max(min(gu.hideObject, gu.knockout), 1.0 - ownColor.a);\n    let innerGlowAlpha = ((maxTotalAlpha - totalAlpha) / maxTotalAlpha) * gu.strength * gu.alpha * gu.inner * ownColor.a;\n\n    ownColor.a = max(ownColor.a * gu.knockout * (1.0 - gu.hideObject), 0.0001);\n    let mix1 = mix(ownColor.rgb, gu.color.rgb, innerGlowAlpha / (innerGlowAlpha + ownColor.a));\n    let mix2 = mix(mix1, gu.color.rgb, outerGlowAlpha / (innerGlowAlpha + ownColor.a + outerGlowAlpha));\n    let resultAlpha = min(ownColor.a + outerGlowAlpha + innerGlowAlpha, 1.0);\n    return vec4<f32>(mix2 * resultAlpha, resultAlpha);\n}";
+            WGShaderLib.glow_frag = "struct FragmentInput {\n    @location(0) vTextureCoord: vec2<f32>,\n    @location(1) vColor: vec4<f32>,\n};\n\nstruct GlowUniforms {\n    dist: f32,\n    angle: f32,\n    padding0: vec2<f32>,\n    color: vec4<f32>,\n    alpha: f32,\n    blurX: f32,\n    blurY: f32,\n    strength: f32,\n    inner: f32,\n    knockout: f32,\n    hideObject: f32,\n    padding1: f32,\n    uTextureSize: vec2<f32>,\n    padding2: vec2<f32>,\n};\n\n@group(1) @binding(0)\nvar<uniform> gu: GlowUniforms;\n\n@group(0) @binding(1)\nvar uSampler: sampler;\n\n@group(0) @binding(2)\nvar uTexture: texture_2d<f32>;\n\nfn random(scale: vec2<f32>, fragCoord: vec2<f32>) -> f32 {\n    return fract(sin(dot(fragCoord, scale)) * 43758.5453);\n}\n\n@fragment\nfn main(input: FragmentInput, @builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<f32> {\n    let baseUv = input.vTextureCoord;\n    let px = vec2<f32>(1.0 / gu.uTextureSize.x, 1.0 / gu.uTextureSize.y);\n    let linearSamplingTimes = 7.0;\n    let circleSamplingTimes = 12.0;\n    var ownColor = textureSample(uTexture, uSampler, baseUv);\n    var curColor: vec4<f32>;\n    var totalAlpha = 0.0;\n    var maxTotalAlpha = 0.0;\n    var curDistanceX = 0.0;\n    var curDistanceY = 0.0;\n    var offsetX = gu.dist * cos(gu.angle) * px.x;\n    var offsetY = gu.dist * sin(gu.angle) * px.y;\n\n    let PI = 3.14159265358979323846264;\n    var cosAngle: f32;\n    var sinAngle: f32;\n    var offset = PI * 2.0 / circleSamplingTimes * random(vec2<f32>(12.9898, 78.233), fragCoord.xy);\n    var stepX = gu.blurX * px.x / linearSamplingTimes;\n    var stepY = gu.blurY * px.y / linearSamplingTimes;\n\n    var a = 0.0;\n    loop {\n        if (a > PI * 2.0) {\n            break;\n        }\n        cosAngle = cos(a + offset);\n        sinAngle = sin(a + offset);\n        for (var i = 1.0; i <= linearSamplingTimes; i = i + 1.0) {\n            curDistanceX = i * stepX * cosAngle;\n            curDistanceY = i * stepY * sinAngle;\n            let sampleX = baseUv.x + curDistanceX - offsetX;\n            let sampleY = baseUv.y + curDistanceY - offsetY;\n            let sampleCoord = clamp(vec2<f32>(sampleX, sampleY), vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));\n            curColor = textureSample(uTexture, uSampler, sampleCoord);\n            let inBounds = f32(sampleX >= 0.0 && sampleX <= 1.0 && sampleY >= 0.0 && sampleY <= 1.0);\n            totalAlpha = totalAlpha + (linearSamplingTimes - i) * curColor.a * inBounds;\n            maxTotalAlpha = maxTotalAlpha + (linearSamplingTimes - i);\n        }\n        a = a + PI * 2.0 / circleSamplingTimes;\n    }\n\n    ownColor.a = max(ownColor.a, 0.0001);\n    ownColor = vec4<f32>(ownColor.rgb / ownColor.a, ownColor.a);\n\n    let outerGlowAlpha = (totalAlpha / maxTotalAlpha) * gu.strength * gu.alpha * (1.0 - gu.inner) * max(min(gu.hideObject, gu.knockout), 1.0 - ownColor.a);\n    let innerGlowAlpha = ((maxTotalAlpha - totalAlpha) / maxTotalAlpha) * gu.strength * gu.alpha * gu.inner * ownColor.a;\n\n    ownColor.a = max(ownColor.a * gu.knockout * (1.0 - gu.hideObject), 0.0001);\n    let mix1 = mix(ownColor.rgb, gu.color.rgb, innerGlowAlpha / (innerGlowAlpha + ownColor.a));\n    let mix2 = mix(mix1, gu.color.rgb, outerGlowAlpha / (innerGlowAlpha + ownColor.a + outerGlowAlpha));\n    let resultAlpha = min(ownColor.a + outerGlowAlpha + innerGlowAlpha, 1.0);\n    return vec4<f32>(mix2 * resultAlpha, resultAlpha);\n}";
             // ===== ETC alpha mask 变体 =====
             // 这些着色器需要额外的 sampler/texture 绑定用于alpha mask
-            WGShaderLib.texture_etc_alphamask_frag = "struct FragmentInput {\n    @location(0) vTextureCoord: vec2<f32>,\n    @location(1) vColor: vec4<f32>,\n};\n\n@group(0) @binding(1)\nvar uSampler: sampler;\n\n@group(0) @binding(2)\nvar uTexture: texture_2d<f32>;\n\n@group(0) @binding(3)\nvar uSamplerAlphaMask: sampler;\n\n@group(0) @binding(4)\nvar uTextureAlphaMask: texture_2d<f32>;\n\n@fragment\nfn main(input: FragmentInput) -> @location(0) vec4<f32> {\n     // WebGPU \u7EB9\u7406\u5750\u6807\u539F\u70B9\u5728\u5DE6\u4E0A\uFF0C\u9700\u8981\u7FFB\u8F6C V \u5750\u6807\n     let uv = vec2<f32>(input.vTextureCoord.x, 1.0 - input.vTextureCoord.y);\n     let alpha = textureSample(uTextureAlphaMask, uSamplerAlphaMask, uv).r;\n     if (alpha < 0.0039) {\n         discard;\n     }\n     var v4Color = textureSample(uTexture, uSampler, uv);\n     v4Color = vec4<f32>(v4Color.rgb * alpha, alpha);\n     return v4Color * input.vColor;\n}";
-            WGShaderLib.colorTransform_frag_etc_alphamask_frag = "struct FragmentInput {\n    @location(0) vTextureCoord: vec2<f32>,\n    @location(1) vColor: vec4<f32>,\n};\n\nstruct ColorMatrix {\n    matrix: mat4x4<f32>,\n    colorAdd: vec4<f32>,\n};\n\n@group(1) @binding(0)\nvar<uniform> cm: ColorMatrix;\n\n@group(0) @binding(1)\nvar uSampler: sampler;\n\n@group(0) @binding(2)\nvar uTexture: texture_2d<f32>;\n\n@group(0) @binding(3)\nvar uSamplerAlphaMask: sampler;\n\n@group(0) @binding(4)\nvar uTextureAlphaMask: texture_2d<f32>;\n\n@fragment\nfn main(input: FragmentInput) -> @location(0) vec4<f32> {\n     // WebGPU \u7EB9\u7406\u5750\u6807\u539F\u70B9\u5728\u5DE6\u4E0A\uFF0C\u9700\u8981\u7FFB\u8F6C V \u5750\u6807\n     let uv = vec2<f32>(input.vTextureCoord.x, 1.0 - input.vTextureCoord.y);\n     let alpha = textureSample(uTextureAlphaMask, uSamplerAlphaMask, uv).r;\n     if (alpha < 0.0039) {\n         discard;\n     }\n     var texColor = textureSample(uTexture, uSampler, uv);\n     if (texColor.a > 0.0) {\n         texColor = vec4<f32>(texColor.rgb / texColor.a, texColor.a);\n     }\n     var v4Color = clamp(texColor * cm.matrix + cm.colorAdd, vec4<f32>(0.0), vec4<f32>(1.0));\n     v4Color = vec4<f32>(v4Color.rgb * alpha, alpha);\n     return v4Color * input.vColor;\n}";
+            WGShaderLib.texture_etc_alphamask_frag = "struct FragmentInput {\n    @location(0) vTextureCoord: vec2<f32>,\n    @location(1) vColor: vec4<f32>,\n};\n\n@group(0) @binding(1)\nvar uSampler: sampler;\n\n@group(0) @binding(2)\nvar uTexture: texture_2d<f32>;\n\n@group(0) @binding(3)\nvar uSamplerAlphaMask: sampler;\n\n@group(0) @binding(4)\nvar uTextureAlphaMask: texture_2d<f32>;\n\n@fragment\nfn main(input: FragmentInput) -> @location(0) vec4<f32> {\n     let uv = input.vTextureCoord;\n     let alpha = textureSample(uTextureAlphaMask, uSamplerAlphaMask, uv).r;\n     if (alpha < 0.0039) {\n         discard;\n     }\n     var v4Color = textureSample(uTexture, uSampler, uv);\n     v4Color = vec4<f32>(v4Color.rgb * alpha, alpha);\n     return v4Color * input.vColor;\n}";
+            WGShaderLib.colorTransform_frag_etc_alphamask_frag = "struct FragmentInput {\n    @location(0) vTextureCoord: vec2<f32>,\n    @location(1) vColor: vec4<f32>,\n};\n\nstruct ColorMatrix {\n    matrix: mat4x4<f32>,\n    colorAdd: vec4<f32>,\n};\n\n@group(1) @binding(0)\nvar<uniform> cm: ColorMatrix;\n\n@group(0) @binding(1)\nvar uSampler: sampler;\n\n@group(0) @binding(2)\nvar uTexture: texture_2d<f32>;\n\n@group(0) @binding(3)\nvar uSamplerAlphaMask: sampler;\n\n@group(0) @binding(4)\nvar uTextureAlphaMask: texture_2d<f32>;\n\n@fragment\nfn main(input: FragmentInput) -> @location(0) vec4<f32> {\n     let uv = input.vTextureCoord;\n     let alpha = textureSample(uTextureAlphaMask, uSamplerAlphaMask, uv).r;\n     if (alpha < 0.0039) {\n         discard;\n     }\n     var texColor = textureSample(uTexture, uSampler, uv);\n     if (texColor.a > 0.0) {\n         texColor = vec4<f32>(texColor.rgb / texColor.a, texColor.a);\n     }\n     var v4Color = clamp(texColor * cm.matrix + cm.colorAdd, vec4<f32>(0.0), vec4<f32>(1.0));\n     v4Color = vec4<f32>(v4Color.rgb * alpha, alpha);\n     return v4Color * input.vColor;\n}";
             return WGShaderLib;
         }());
         web.WGShaderLib = WGShaderLib;
@@ -13981,6 +13959,11 @@ var egret;
               * 调整渲染目标大小
               */
             WebGPURenderTarget.prototype.resize = function (width, height) {
+                width = Math.max(Math.ceil(width) || 1, 1);
+                height = Math.max(Math.ceil(height) || 1, 1);
+                if (this.texture && this.width === width && this.height === height) {
+                    return;
+                }
                 this._resize(width, height);
                 // 销毁旧纹理 - 使用延迟销毁避免WebGPU错误
                 var context = web.WebGPURenderContext.getInstance();
@@ -13998,6 +13981,10 @@ var egret;
                     this.depthStencilTextureView = null;
                     // depthStencil纹理也使用延迟销毁
                     context.deleteGPUTexture(dsTexture);
+                }
+                // 离屏RenderTarget立即重建纹理，确保后续pushDrawTexture拿到的texture不为null
+                if (this.useFrameBuffer) {
+                    this.initFrameBuffer();
                 }
                 // 关键修复：如果原来启用了stencil，立即创建新的匹配尺寸的depthStencil纹理
                 // 不要等到enabledStencil被调用，因为那时可能已经有RenderPass在等待
@@ -14362,66 +14349,61 @@ var egret;
                     var vertices = this.vertices;
                     var verticesUint32View = this._verticesUint32View;
                     var index = this.vertexIndex * this.vertSize;
-                    var normalizedSourceWidth = sourceWidth / width;
-                    var normalizedSourceHeight = sourceHeight / height;
-                    // 着色器中已经做了 1.0 - v 翻转
-                    // 为了正确显示，顶点中的V坐标也要做相同的翻转
-                    // 这样: 顶点V翻转 -> 着色器V翻转 -> 双重翻转 = 取消，回到原始
-                    var vStart = 1.0 - sourceY - normalizedSourceHeight;
-                    var vEnd = 1.0 - sourceY;
                     if (rotated) {
-                        var temp = normalizedSourceWidth;
-                        normalizedSourceWidth = normalizedSourceHeight;
-                        normalizedSourceHeight = temp;
+                        var temp = sourceWidth;
+                        sourceWidth = sourceHeight / width;
+                        sourceHeight = temp / height;
                         // 顶点0
                         vertices[index++] = tx;
                         vertices[index++] = ty;
-                        vertices[index++] = normalizedSourceWidth + sourceX;
-                        vertices[index++] = vStart;
+                        vertices[index++] = sourceWidth + sourceX;
+                        vertices[index++] = sourceY;
                         verticesUint32View[index++] = alpha;
                         // 顶点1
                         vertices[index++] = a * w + tx;
                         vertices[index++] = b * w + ty;
-                        vertices[index++] = normalizedSourceWidth + sourceX;
-                        vertices[index++] = vEnd;
+                        vertices[index++] = sourceWidth + sourceX;
+                        vertices[index++] = sourceHeight + sourceY;
                         verticesUint32View[index++] = alpha;
                         // 顶点2
                         vertices[index++] = a * w + c * h + tx;
                         vertices[index++] = d * h + b * w + ty;
                         vertices[index++] = sourceX;
-                        vertices[index++] = vEnd;
+                        vertices[index++] = sourceHeight + sourceY;
                         verticesUint32View[index++] = alpha;
                         // 顶点3
                         vertices[index++] = c * h + tx;
                         vertices[index++] = d * h + ty;
                         vertices[index++] = sourceX;
-                        vertices[index++] = vStart;
+                        vertices[index++] = sourceY;
                         verticesUint32View[index++] = alpha;
                     }
                     else {
+                        sourceWidth = sourceWidth / width;
+                        sourceHeight = sourceHeight / height;
                         // 顶点0
                         vertices[index++] = tx;
                         vertices[index++] = ty;
                         vertices[index++] = sourceX;
-                        vertices[index++] = vStart;
+                        vertices[index++] = sourceY;
                         verticesUint32View[index++] = alpha;
                         // 顶点1
                         vertices[index++] = a * w + tx;
                         vertices[index++] = b * w + ty;
-                        vertices[index++] = normalizedSourceWidth + sourceX;
-                        vertices[index++] = vStart;
+                        vertices[index++] = sourceWidth + sourceX;
+                        vertices[index++] = sourceY;
                         verticesUint32View[index++] = alpha;
                         // 顶点2
                         vertices[index++] = a * w + c * h + tx;
                         vertices[index++] = d * h + b * w + ty;
-                        vertices[index++] = normalizedSourceWidth + sourceX;
-                        vertices[index++] = vEnd;
+                        vertices[index++] = sourceWidth + sourceX;
+                        vertices[index++] = sourceHeight + sourceY;
                         verticesUint32View[index++] = alpha;
                         // 顶点3
                         vertices[index++] = c * h + tx;
                         vertices[index++] = d * h + ty;
                         vertices[index++] = sourceX;
-                        vertices[index++] = vEnd;
+                        vertices[index++] = sourceHeight + sourceY;
                         verticesUint32View[index++] = alpha;
                     }
                     // 缓存索引数组

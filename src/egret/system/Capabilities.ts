@@ -439,10 +439,17 @@ namespace egret {
         static _supportedCompressedTexture: SupportedCompressedTexture = {} as SupportedCompressedTexture;
 
         static get supportedCompressedTexture(): SupportedCompressedTexture {
-            if (this._supportedCompressedTexture && this._supportedCompressedTexture.pvrtc != undefined && this._supportedCompressedTexture != undefined) {
+            if (this._supportedCompressedTexture && this._supportedCompressedTexture.pvrtc != undefined) {
+                return this._supportedCompressedTexture;
+            } else if (this.renderMode === "webgpu") {
+                this._supportedCompressedTexture = {
+                    pvrtc: false,
+                    astc: false,
+                    etc1: false
+                };
                 return this._supportedCompressedTexture;
             } else {
-                // 只有 native 环境
+                // 只有 native/webgl 环境
                 egret['web'] ? egret['web'].WebGLRenderContext.getInstance().getSupportedCompressedTexture() : null;
                 return this._supportedCompressedTexture;
             }

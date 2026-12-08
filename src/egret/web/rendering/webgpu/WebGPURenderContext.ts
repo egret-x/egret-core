@@ -72,9 +72,13 @@ namespace egret.web {
         private indexGPUBuffer: GPUBuffer = null;
         private uniformBuffer: GPUBuffer = null;
 
-        // ===== 滤镜专用uniform缓冲 =====
+        // ===== 滤镜专用uniform缓冲（按256字节对齐分槽，避免同帧多滤镜互相覆写） =====
         private filterUniformBuffer: GPUBuffer = null;
-        private static readonly FILTER_UNIFORM_SIZE = 512; // 足够容纳最大的filter uniform数据
+        private static readonly FILTER_UNIFORM_STRIDE = 256;
+        private static readonly FILTER_UNIFORM_MAX_SLOTS = 64;
+        private filterUniformSlot: number = 0;
+        private tempBuffersToDestroy: GPUBuffer[] = [];
+        private pendingReleaseBuffers: WebGPURenderBuffer[] = [];
 
         // ===== 管线与着色器 =====
         private pipelineCache: { [key: string]: GPURenderPipeline } = {};
@@ -114,6 +118,13 @@ namespace egret.web {
             this.vao = new WebGPUVertexArrayObject();
 
             this.setGlobalCompositeOperation("source-over");
+
+            // WebGPU模式下同步初始化压缩纹理能力，避免Capabilities.supportedCompressedTexture误触发WebGLRenderContext初始化
+            egret.Capabilities._supportedCompressedTexture = {
+                pvrtc: false,
+                astc: false,
+                etc1: false
+            };
 
             // 启动异步初始化
             this._initPromise = this.initWebGPU();
@@ -217,9 +228,9 @@ namespace egret.web {
                 usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
             });
 
-            // 滤镜专用uniform buffer
+            // 滤镜专用分槽uniform buffer（256字节 * 64槽 = 16KB）
             this.filterUniformBuffer = this.device.createBuffer({
-                size: WebGPURenderContext.FILTER_UNIFORM_SIZE,
+                size: WebGPURenderContext.FILTER_UNIFORM_STRIDE * WebGPURenderContext.FILTER_UNIFORM_MAX_SLOTS,
                 usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
             });
         }
@@ -660,18 +671,32 @@ namespace egret.web {
          }
 
         /**
-         * 填充filter uniform buffer并返回对应的bind group
+         * 填充filter uniform buffer并返回对应的bind group（每个filter使用独立256字节槽位）
          */
         private createFilterBindGroup(filter: Filter, textureWidth: number, textureHeight: number): GPUBindGroup {
             const uniformData = this.buildFilterUniformData(filter, textureWidth, textureHeight);
             if (!uniformData) return null;
 
-            this.device.queue.writeBuffer(this.filterUniformBuffer, 0, uniformData);
+            let buffer = this.filterUniformBuffer;
+            let offset = 0;
+            if (this.filterUniformSlot < WebGPURenderContext.FILTER_UNIFORM_MAX_SLOTS) {
+                offset = this.filterUniformSlot * WebGPURenderContext.FILTER_UNIFORM_STRIDE;
+                this.filterUniformSlot++;
+                this.device.queue.writeBuffer(buffer, offset, uniformData);
+            } else {
+                // 超出单帧槽位上限时创建临时uniform buffer，下帧销毁
+                buffer = this.device.createBuffer({
+                    size: Math.max(256, (uniformData.byteLength + 3) & ~3),
+                    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+                });
+                this.device.queue.writeBuffer(buffer, 0, uniformData);
+                this.tempBuffersToDestroy.push(buffer);
+            }
 
             return this.device.createBindGroup({
                 layout: this.bindGroupLayoutCache['filter'],
                 entries: [
-                    { binding: 0, resource: { buffer: this.filterUniformBuffer, size: uniformData.byteLength } },
+                    { binding: 0, resource: { buffer: buffer, offset: offset, size: uniformData.byteLength } },
                 ]
             });
         }
@@ -693,10 +718,10 @@ namespace egret.web {
                     }
                 }
                 if (colorAdd) {
-                    data[16] = colorAdd[0];
-                    data[17] = colorAdd[1];
-                    data[18] = colorAdd[2];
-                    data[19] = colorAdd[3];
+                    data[16] = colorAdd.x !== undefined ? colorAdd.x : (colorAdd[0] || 0);
+                    data[17] = colorAdd.y !== undefined ? colorAdd.y : (colorAdd[1] || 0);
+                    data[18] = colorAdd.z !== undefined ? colorAdd.z : (colorAdd[2] || 0);
+                    data[19] = colorAdd.w !== undefined ? colorAdd.w : (colorAdd[3] || 0);
                 }
                 return data;
             } else if (filter.type === "blurX" || filter.type === "blurY") {
@@ -711,45 +736,6 @@ namespace egret.web {
                 data[5] = textureHeight;
                 return data;
             } else if (filter.type === "glow") {
-                // GlowUniforms: dist(1) + angle(1) + padding(2) + color(4) + alpha(1) + blurX(1) + blurY(1) + strength(1) + inner(1) + knockout(1) + hideObject(1) + padding(1) + uTextureSize(2) + padding(2) = 64 bytes
-                const data = new Float32Array(16);
-                const u = filter.$uniforms;
-                data[0] = (u.dist || 0) * filterScale;
-                data[1] = u.angle || 0;
-                // data[2], data[3] = padding
-                if (u.color) {
-                    data[4] = u.color[0] || 0;
-                    data[5] = u.color[1] || 0;
-                    data[6] = u.color[2] || 0;
-                    data[7] = u.color[3] || 0;
-                }
-                data[8] = u.alpha !== undefined ? u.alpha : 1;
-                data[9] = (u.blurX || 0) * filterScale;
-                data[10] = (u.blurY || 0) * filterScale;
-                data[11] = u.strength || 0;
-                data[12] = u.inner || 0;
-                data[13] = u.knockout || 0;
-                data[14] = u.hideObject || 0;
-                // data[15] = padding
-                // We need a second vec4 for uTextureSize + padding
-                // But we only have 16 floats (64 bytes). Let's extend to 20 floats (80 bytes)
-                // Actually the struct needs uTextureSize at offset 48+. Let me recalculate.
-                // The WGSL struct:
-                //   dist: f32           [0]
-                //   angle: f32          [4]
-                //   padding0: vec2<f32> [8]
-                //   color: vec4<f32>    [16]
-                //   alpha: f32          [32]
-                //   blurX: f32          [36]
-                //   blurY: f32          [40]
-                //   strength: f32       [44]
-                //   inner: f32          [48]
-                //   knockout: f32       [52]
-                //   hideObject: f32     [56]
-                //   padding1: f32       [60]
-                //   uTextureSize: vec2  [64]
-                //   padding2: vec2      [72]
-                // Total = 80 bytes = 20 floats
                 return this.buildGlowUniformData(filter, textureWidth, textureHeight, filterScale);
             }
             return null;
@@ -758,25 +744,26 @@ namespace egret.web {
         private buildGlowUniformData(filter: Filter, textureWidth: number, textureHeight: number, filterScale: number): Float32Array {
             const data = new Float32Array(20); // 80 bytes
             const u = filter.$uniforms;
-            data[0] = (u.dist || 0) * filterScale;    // dist
-            data[1] = u.angle || 0;                     // angle
+            const c = u.color;
+            data[0] = (u.dist || 0) * filterScale;                                  // dist
+            data[1] = u.angle || 0;                                                 // angle
             // data[2], data[3] = padding0
-            data[4] = u.color ? (u.color[0] || 0) : 0;  // color.r
-            data[5] = u.color ? (u.color[1] || 0) : 0;  // color.g
-            data[6] = u.color ? (u.color[2] || 0) : 0;  // color.b
-            data[7] = u.color ? (u.color[3] || 0) : 0;  // color.a
-            data[8] = u.alpha !== undefined ? u.alpha : 1;  // alpha
-            data[9] = (u.blurX || 0) * filterScale;   // blurX
-            data[10] = (u.blurY || 0) * filterScale;  // blurY
-            data[11] = u.strength || 0;                  // strength
-            data[12] = u.inner || 0;                     // inner
-            data[13] = u.knockout || 0;                  // knockout
-            data[14] = u.hideObject || 0;                // hideObject
-            data[15] = 0;                                // padding1
-            data[16] = textureWidth;                     // uTextureSize.x
-            data[17] = textureHeight;                    // uTextureSize.y
-            data[18] = 0;                                // padding2.x
-            data[19] = 0;                                // padding2.y
+            data[4] = c ? (c.x !== undefined ? c.x : (c[0] || 0)) : 0;              // color.r
+            data[5] = c ? (c.y !== undefined ? c.y : (c[1] || 0)) : 0;              // color.g
+            data[6] = c ? (c.z !== undefined ? c.z : (c[2] || 0)) : 0;              // color.b
+            data[7] = c ? (c.w !== undefined ? c.w : (c[3] || 0)) : 0;              // color.a
+            data[8] = u.alpha !== undefined ? u.alpha : 1;                          // alpha
+            data[9] = (u.blurX || 0) * filterScale;                                 // blurX
+            data[10] = (u.blurY || 0) * filterScale;                                // blurY
+            data[11] = u.strength || 0;                                             // strength
+            data[12] = u.inner || 0;                                                // inner
+            data[13] = u.knockout || 0;                                             // knockout
+            data[14] = u.hideObject || 0;                                           // hideObject
+            data[15] = 0;                                                           // padding1
+            data[16] = textureWidth;                                                // uTextureSize.x
+            data[17] = textureHeight;                                               // uTextureSize.y
+            data[18] = 0;                                                           // padding2.x
+            data[19] = 0;                                                           // padding2.y
             return data;
         }
 
@@ -951,23 +938,14 @@ namespace egret.web {
             }
 
             let gpuTexture: GPUTexture;
-            let offsetX: number;
-            let offsetY: number;
-            let needRestoreTransform = false;
-            
-            if (image["gpuTexture"]) {
-                // render target 纹理：需要坐标翻转
+            if (image["texture"] || (image.source && image.source["texture"])) {
+                // RenderTarget 纹理（RenderTexture / cacheAsBitmap）
+                gpuTexture = image["texture"] || image.source["texture"];
+            } else if (image["gpuTexture"]) {
                 gpuTexture = image["gpuTexture"];
-                buffer.saveTransform();
-                offsetX = buffer.$offsetX;
-                offsetY = buffer.$offsetY;
-                buffer.useOffset();
-                buffer.transform(1, 0, 0, -1, 0, destHeight + destY * 2);
-                needRestoreTransform = true;
-            } else if (!image.source && !image["gpuTexture"]) {
+            } else if (!image.source) {
                 return;
             } else {
-                // 普通图片纹理：getGPUTexture会处理加载
                 gpuTexture = this.getGPUTexture(image);
             }
 
@@ -980,12 +958,6 @@ namespace egret.web {
                 destX, destY, destWidth, destHeight,
                 imageSourceWidth, imageSourceHeight,
                 undefined, undefined, undefined, undefined, rotated, smoothing);
-
-            if (needRestoreTransform) {
-                buffer.$offsetX = offsetX;
-                buffer.$offsetY = offsetY;
-                buffer.restoreTransform();
-            }
         }
 
         public drawMesh(image: BitmapData,
@@ -999,23 +971,14 @@ namespace egret.web {
             }
 
             let gpuTexture: GPUTexture;
-            let offsetX: number;
-            let offsetY: number;
-            let needRestoreTransform = false;
-            
-            if (image["gpuTexture"]) {
-                // render target 纹理：需要坐标翻转
+            if (image["texture"] || (image.source && image.source["texture"])) {
+                // RenderTarget 纹理（RenderTexture / cacheAsBitmap）
+                gpuTexture = image["texture"] || image.source["texture"];
+            } else if (image["gpuTexture"]) {
                 gpuTexture = image["gpuTexture"];
-                buffer.saveTransform();
-                offsetX = buffer.$offsetX;
-                offsetY = buffer.$offsetY;
-                buffer.useOffset();
-                buffer.transform(1, 0, 0, -1, 0, destHeight + destY * 2);
-                needRestoreTransform = true;
-            } else if (!image.source && !image["gpuTexture"]) {
+            } else if (!image.source) {
                 return;
             } else {
-                // 普通图片纹理：getGPUTexture会处理加载
                 gpuTexture = this.getGPUTexture(image);
             }
 
@@ -1027,12 +990,6 @@ namespace egret.web {
                 sourceX, sourceY, sourceWidth, sourceHeight,
                 destX, destY, destWidth, destHeight,
                 imageSourceWidth, imageSourceHeight, meshUVs, meshVertices, meshIndices, bounds, rotated, smoothing);
-
-            if (needRestoreTransform) {
-                buffer.$offsetX = offsetX;
-                buffer.$offsetY = offsetY;
-                buffer.restoreTransform();
-            }
         }
 
         public drawTexture(texture: GPUTexture,
@@ -1195,24 +1152,15 @@ namespace egret.web {
              // 标记纹理为预乘alpha，与WebGL行为保持一致
              texture[UNPACK_PREMULTIPLY_ALPHA_WEBGL] = true;
  
-             // HTMLImageElement 和 HTMLCanvasElement 都需要确保已加载
-             if (source instanceof HTMLCanvasElement) {
-                 this.device.queue.copyExternalImageToTexture(
-                     { source: source },
-                     { texture: texture, premultipliedAlpha: true },
-                     { width, height }
-                 );
-             } else if (source instanceof HTMLImageElement) {
-                 // 对于 HTMLImageElement，必须等待图片完全加载
+             // HTMLImageElement 需要确保已加载，其余外部图像源（HTMLCanvasElement / ImageBitmap / OffscreenCanvas 等）直接上传
+             if (source instanceof HTMLImageElement) {
                  if (source.complete && source.naturalWidth > 0 && source.naturalHeight > 0) {
-                     // 图片已加载
                      this.device.queue.copyExternalImageToTexture(
                          { source: source },
                          { texture: texture, premultipliedAlpha: true },
                          { width, height }
                      );
                  } else {
-                     // 图片还在加载，等待加载完成
                      const onLoadHandler = () => {
                          this.device.queue.copyExternalImageToTexture(
                              { source: source },
@@ -1223,6 +1171,12 @@ namespace egret.web {
                      };
                      source.addEventListener('load', onLoadHandler);
                  }
+             } else {
+                 this.device.queue.copyExternalImageToTexture(
+                     { source: source as any },
+                     { texture: texture, premultipliedAlpha: true },
+                     { width, height }
+                 );
              }
  
              return texture;
@@ -1336,6 +1290,29 @@ namespace egret.web {
                  }
              }
              this.texturesToDestroy.length = 0;
+             for (let i = 0; i < this.tempBuffersToDestroy.length; i++) {
+                 try {
+                     this.tempBuffersToDestroy[i].destroy();
+                 } catch (e) {
+                 }
+             }
+             this.tempBuffersToDestroy.length = 0;
+         }
+
+         /**
+          * 延迟回收离屏RenderBuffer，待本帧GPU命令提交后再放回对象池
+          */
+         public deferReleaseBuffer(buffer: WebGPURenderBuffer): void {
+             if (buffer && this.pendingReleaseBuffers.indexOf(buffer) === -1) {
+                 this.pendingReleaseBuffers.push(buffer);
+             }
+         }
+
+         private flushReleaseBuffers(): void {
+             for (let i = 0; i < this.pendingReleaseBuffers.length; i++) {
+                 WebGPURenderBuffer.release(this.pendingReleaseBuffers[i]);
+             }
+             this.pendingReleaseBuffers.length = 0;
          }
 
         // ===================== 核心绘制执行 =====================
@@ -1410,8 +1387,9 @@ namespace egret.web {
                  return;
              }
              
-             // 在绘制前先销毁待销毁的纹理
+             // 在绘制前先销毁待销毁的纹理并重置滤镜uniform槽位
              this.flushDestroyTextures();
+             this.filterUniformSlot = 0;
 
             // 确保第一个命令是 ACT_BUFFER
             if (this.drawCmdManager.drawDataLen > 0) {
@@ -1556,7 +1534,9 @@ namespace egret.web {
                         break;
                     }
                     case GPU_DRAWABLE_TYPE.TEXTURE: {
+                        let indexCount = data.count * 3;
                         if (!renderPassEncoder || !data.texture) {
+                            offset += indexCount;
                             break;
                         }
 
@@ -1570,6 +1550,7 @@ namespace egret.web {
                             let pipeline = this.getFilterPipeline(filter, stencil);
                             if (!pipeline) {
                                 console.warn('getFilterPipeline returned null for filter type:', filter.type, 'stencil:', stencil);
+                                offset += indexCount;
                                 break;
                             }
                             renderPassEncoder.setPipeline(pipeline);
@@ -1622,7 +1603,6 @@ namespace egret.web {
                             }
                         }
 
-                        let indexCount = data.count * 3;
                         renderPassEncoder.drawIndexed(indexCount, 1, offset);
                         offset += indexCount;
 
@@ -1632,8 +1612,11 @@ namespace egret.web {
                         break;
                     }
                     case GPU_DRAWABLE_TYPE.RECT: {
-                        
-                        if (!renderPassEncoder) break;
+                        let indexCount = data.count * 3;
+                        if (!renderPassEncoder) {
+                            offset += indexCount;
+                            break;
+                        }
 
                         // 所有RenderPass现在都有depthStencil attachment，所以总是使用stencil变体的Pipeline
                         let stencil = true;
@@ -1650,7 +1633,6 @@ namespace egret.web {
                             renderPassEncoder.setStencilReference(this.activatedBuffer.stencilHandleCount);
                         }
 
-                        let indexCount = data.count * 3;
                         renderPassEncoder.drawIndexed(indexCount, 1, offset);
                         offset += indexCount;
 
@@ -1767,7 +1749,7 @@ namespace egret.web {
                              if (renderPassEncoder) {
                                  renderPassEncoder.end();
                              }
-                             renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'clear');
+                             renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'clear', true);
                              // beginRenderPass总是附加depthStencil
                              currentRenderPassHasDepthStencil = true;
                          }
@@ -1832,6 +1814,7 @@ namespace egret.web {
 
             this.drawCmdManager.clear();
             this.vao.clear();
+            this.flushReleaseBuffers();
         }
 
         // ===================== 滤镜支持 =====================
@@ -1852,7 +1835,7 @@ namespace egret.web {
                     output.globalAlpha = 1;
                     this.drawToRenderTarget(filter, input, output);
                     if (input != originInput) {
-                        WebGPURenderBuffer.release(input);
+                        this.deferReleaseBuffer(input);
                     }
                     input = output;
                 }
@@ -1862,7 +1845,7 @@ namespace egret.web {
             this.drawToRenderTarget(filter, input, this.currentBuffer);
 
             if (input != originInput) {
-                WebGPURenderBuffer.release(input);
+                this.deferReleaseBuffer(input);
             }
         }
 
@@ -1894,7 +1877,7 @@ namespace egret.web {
                     temp.globalAlpha = 1;
                     this.drawToRenderTarget((<BlurFilter>filter).blurXFilter, input, temp);
                     if (input != originInput) {
-                        WebGPURenderBuffer.release(input);
+                        this.deferReleaseBuffer(input);
                     }
                     input = temp;
                     filter = blurYFilter;
@@ -1903,17 +1886,17 @@ namespace egret.web {
                 }
             }
 
+            input.rootRenderTarget.activate();
             output.saveTransform();
             const scale = Math.max(egret.sys.DisplayList.$canvasScaleFactor, 2);
             output.transform(1 / scale, 0, 0, 1 / scale, 0, 0);
-            output.transform(1, 0, 0, -1, 0, height);
             output.currentTexture = input.rootRenderTarget.texture as any;
             this.vao.cacheArrays(output, 0, 0, width, height, 0, 0, width, height, width, height);
             output.restoreTransform();
             this.drawCmdManager.pushDrawTexture(input.rootRenderTarget.texture, 2, filter, width, height);
 
             if (input != originInput) {
-                WebGPURenderBuffer.release(input);
+                this.deferReleaseBuffer(input);
             }
 
             this.popBuffer();
