@@ -147,6 +147,11 @@ namespace egret.web {
             if (!this.useFrameBuffer) {
                 return;
             }
+            const context = WebGPURenderContext.getInstance();
+            if (this.texture && this.texture["_deviceEpoch"] !== context.deviceEpoch) {
+                this.texture = null;
+                this.textureView = null;
+            }
             if (!this.texture) {
                 this.initFrameBuffer();
             }
@@ -156,21 +161,23 @@ namespace egret.web {
          * 创建离屏渲染纹理
          */
         public initFrameBuffer(): void {
-            if (this.texture) {
+            const context = WebGPURenderContext.getInstance();
+            if (this.texture && this.texture["_deviceEpoch"] === context.deviceEpoch) {
                 return;
             }
-            const device = WebGPURenderContext.getInstance().device;
+            const device = context.device;
             if (!device) {
                 return;
             }
             this.texture = device.createTexture({
                 size: { width: this.width, height: this.height, depthOrArrayLayers: 1 },
-                format: navigator.gpu.getPreferredCanvasFormat(),
+                format: context.preferredFormat,
                 usage: GPUTextureUsage.RENDER_ATTACHMENT |
                     GPUTextureUsage.TEXTURE_BINDING |
                     GPUTextureUsage.COPY_SRC |
                     GPUTextureUsage.COPY_DST,
             });
+            this.texture["_deviceEpoch"] = context.deviceEpoch;
             this.textureView = this.texture.createView();
         }
 
@@ -194,14 +201,16 @@ namespace egret.web {
           */
          public ensureDepthStencilSize(): void {
              if (this.depthStencilTexture) {
+                 const context = WebGPURenderContext.getInstance();
+                 if (this.depthStencilTexture["_deviceEpoch"] !== context.deviceEpoch) {
+                     this.depthStencilTexture = null;
+                     this.depthStencilTextureView = null;
+                     return;
+                 }
                  // 检查depthStencil的尺寸是否与renderTarget匹配
                  if (this.depthStencilTexture.width !== this.width || this.depthStencilTexture.height !== this.height) {
-                     // 尺寸不匹配，销毁旧的
-                     try {
-                         this.depthStencilTexture.destroy();
-                     } catch (e) {
-                         // 忽略销毁失败
-                     }
+                     // 尺寸不匹配，延迟销毁旧的
+                     context.deleteGPUTexture(this.depthStencilTexture);
                      this.depthStencilTexture = null;
                      this.depthStencilTextureView = null;
                  }
@@ -235,10 +244,11 @@ namespace egret.web {
          * 创建depth-stencil纹理
          */
         private createDepthStencilTexture(): void {
-            if (this.depthStencilTexture) {
+            const context = WebGPURenderContext.getInstance();
+            if (this.depthStencilTexture && this.depthStencilTexture["_deviceEpoch"] === context.deviceEpoch) {
                 return;
             }
-            const device = WebGPURenderContext.getInstance().device;
+            const device = context.device;
             if (!device) {
                 return;
             }
@@ -247,6 +257,7 @@ namespace egret.web {
                 format: WebGPURenderTarget.DEPTH_STENCIL_FORMAT,
                 usage: GPUTextureUsage.RENDER_ATTACHMENT,
             });
+            this.depthStencilTexture["_deviceEpoch"] = context.deviceEpoch;
             this.depthStencilTextureView = this.depthStencilTexture.createView();
         }
 
@@ -269,13 +280,14 @@ namespace egret.web {
          * 销毁渲染目标
          */
         public dispose(): void {
+            const context = WebGPURenderContext.getInstance();
             if (this.texture) {
-                this.texture.destroy();
+                context.deleteGPUTexture(this.texture);
                 this.texture = null;
                 this.textureView = null;
             }
             if (this.depthStencilTexture) {
-                this.depthStencilTexture.destroy();
+                context.deleteGPUTexture(this.depthStencilTexture);
                 this.depthStencilTexture = null;
                 this.depthStencilTextureView = null;
             }

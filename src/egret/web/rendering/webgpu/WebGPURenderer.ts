@@ -770,6 +770,10 @@ namespace egret.web {
             height *= canvasScaleY;
             let x = node.x * canvasScaleX;
             let y = node.y * canvasScaleY;
+            if (node.$texture && node.$texture["_deviceEpoch"] !== buffer.context.deviceEpoch) {
+                node.$texture = null;
+                node.dirtyRender = true;
+            }
             if (node.$canvasScaleX != canvasScaleX || node.$canvasScaleY != canvasScaleY) {
                 node.$canvasScaleX = canvasScaleX;
                 node.$canvasScaleY = canvasScaleY;
@@ -850,6 +854,10 @@ namespace egret.web {
             let canvasScaleY = sys.DisplayList.$canvasScaleY;
             if (width * canvasScaleX < 1 || height * canvasScaleY < 1) {
                 canvasScaleX = canvasScaleY = 1;
+            }
+            if (node.$texture && node.$texture["_deviceEpoch"] !== buffer.context.deviceEpoch) {
+                node.$texture = null;
+                node.dirtyRender = true;
             }
             if (node.$canvasScaleX != canvasScaleX || node.$canvasScaleY != canvasScaleY) {
                 node.$canvasScaleX = canvasScaleX;

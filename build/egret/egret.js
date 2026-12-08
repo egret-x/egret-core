@@ -7279,7 +7279,11 @@ var egret;
             }
             if (egret.Capabilities.renderMode == "webgpu" && this["gpuTexture"]) {
                 var gpuTex = this["gpuTexture"];
-                if (gpuTex && gpuTex.destroy) {
+                var webNs = egret["web"];
+                if (webNs && webNs.WebGPURenderContext) {
+                    webNs.WebGPURenderContext.getInstance().deleteGPUTexture(gpuTex);
+                }
+                else if (gpuTex && gpuTex.destroy) {
                     gpuTex.destroy();
                 }
                 this["gpuTexture"] = null;
@@ -16644,7 +16648,11 @@ var egret;
                 if (this.$texture) {
                     if (egret.Capabilities.renderMode == "webgpu") {
                         var gpuTex = this.$texture;
-                        if (gpuTex && gpuTex.destroy) {
+                        var webNs = egret["web"];
+                        if (webNs && webNs.WebGPURenderContext) {
+                            webNs.WebGPURenderContext.getInstance().deleteGPUTexture(gpuTex);
+                        }
+                        else if (gpuTex && gpuTex.destroy) {
                             try {
                                 gpuTex.destroy();
                             }
@@ -17030,7 +17038,11 @@ var egret;
                 if (this.$texture) {
                     if (egret.Capabilities.renderMode == "webgpu") {
                         var gpuTex = this.$texture;
-                        if (gpuTex && gpuTex.destroy) {
+                        var webNs = egret["web"];
+                        if (webNs && webNs.WebGPURenderContext) {
+                            webNs.WebGPURenderContext.getInstance().deleteGPUTexture(gpuTex);
+                        }
+                        else if (gpuTex && gpuTex.destroy) {
                             try {
                                 gpuTex.destroy();
                             }

@@ -147,55 +147,76 @@ namespace egret.web {
                 egret.$warn(1051);
                 renderMode = "webgl";
             }
-            setRenderMode(renderMode);
 
-            let canvasScaleFactor;
-            if (options.canvasScaleFactor) {
-                canvasScaleFactor = options.canvasScaleFactor;
-            }
-            else if (options.calculateCanvasScaleFactor) {
-                canvasScaleFactor = options.calculateCanvasScaleFactor(sys.canvasHitTestBuffer.context);
-            }
-            else {
-                //based on : https://github.com/jondavidjohn/hidpi-canvas-polyfill
-                let context = sys.canvasHitTestBuffer.context;
-                let backingStore = context.backingStorePixelRatio ||
-                    context.webkitBackingStorePixelRatio ||
-                    context.mozBackingStorePixelRatio ||
-                    context.msBackingStorePixelRatio ||
-                    context.oBackingStorePixelRatio ||
-                    context.backingStorePixelRatio || 1;
-                canvasScaleFactor = (window.devicePixelRatio || 1) / backingStore;
-            }
-            sys.DisplayList.$canvasScaleFactor = canvasScaleFactor;
+            let startWebEngine = (finalRenderMode: string) => {
+                setRenderMode(finalRenderMode);
 
-            let ticker = egret.ticker;
-            startTicker(ticker);
-            if (options.screenAdapter) {
-                egret.sys.screenAdapter = options.screenAdapter;
-            }
-            else if (!egret.sys.screenAdapter) {
-                egret.sys.screenAdapter = new egret.sys.DefaultScreenAdapter();
-            }
-
-            let list = document.querySelectorAll(".egret-player");
-            let length = list.length;
-            for (let i = 0; i < length; i++) {
-                let container = <HTMLDivElement>list[i];
-                let player = new WebPlayer(container, options);
-                container["egret-player"] = player;
-            }
-
-            window.addEventListener("resize", function () {
-                if (isNaN(resizeTimer)) {
-                    resizeTimer = window.setTimeout(doResize, 300);
+                let canvasScaleFactor;
+                if (options.canvasScaleFactor) {
+                    canvasScaleFactor = options.canvasScaleFactor;
                 }
-            });
+                else if (options.calculateCanvasScaleFactor) {
+                    canvasScaleFactor = options.calculateCanvasScaleFactor(sys.canvasHitTestBuffer.context);
+                }
+                else {
+                    //based on : https://github.com/jondavidjohn/hidpi-canvas-polyfill
+                    let context = sys.canvasHitTestBuffer.context;
+                    let backingStore = context.backingStorePixelRatio ||
+                        context.webkitBackingStorePixelRatio ||
+                        context.mozBackingStorePixelRatio ||
+                        context.msBackingStorePixelRatio ||
+                        context.oBackingStorePixelRatio ||
+                        context.backingStorePixelRatio || 1;
+                    canvasScaleFactor = (window.devicePixelRatio || 1) / backingStore;
+                }
+                sys.DisplayList.$canvasScaleFactor = canvasScaleFactor;
+
+                let ticker = egret.ticker;
+                startTicker(ticker);
+                if (options.screenAdapter) {
+                    egret.sys.screenAdapter = options.screenAdapter;
+                }
+                else if (!egret.sys.screenAdapter) {
+                    egret.sys.screenAdapter = new egret.sys.DefaultScreenAdapter();
+                }
+
+                let list = document.querySelectorAll(".egret-player");
+                let length = list.length;
+                for (let i = 0; i < length; i++) {
+                    let container = <HTMLDivElement>list[i];
+                    let player = new WebPlayer(container, options);
+                    container["egret-player"] = player;
+                }
+
+                window.addEventListener("resize", function () {
+                    if (isNaN(resizeTimer)) {
+                        resizeTimer = window.setTimeout(doResize, 300);
+                    }
+                });
+            };
+
+            if (renderMode == "webgpu") {
+                if (typeof navigator !== "undefined" && navigator.gpu) {
+                    WebGPUUtils.checkWebGPUSupportAsync().then((supported) => {
+                        if (!supported) {
+                            console.warn("WebGPU not available on this device, falling back to WebGL.");
+                        }
+                        startWebEngine(supported ? "webgpu" : "webgl");
+                    }).catch(() => {
+                        console.warn("WebGPU check failed, falling back to WebGL.");
+                        startWebEngine("webgl");
+                    });
+                } else {
+                    startWebEngine("webgl");
+                }
+            } else {
+                startWebEngine(renderMode);
+            }
         }
     }
 
     /**
-     * 设置渲染模式。"auto","webgl","canvas"
+     * 设置渲染模式。"auto","webgpu","webgl","canvas"
      * @param renderMode
      */
     function setRenderMode(renderMode: string): void {
@@ -208,7 +229,7 @@ namespace egret.web {
             sys.canvasHitTestBuffer = new CanvasRenderBuffer(3, 3);
             Capabilities["renderMode" + ""] = "webgpu";
         }
-        else if (renderMode == "webgl" && WebGLUtils.checkCanUseWebGL()) {
+        else if ((renderMode == "webgl" || renderMode == "webgpu") && WebGLUtils.checkCanUseWebGL()) {
             sys.RenderBuffer = web.WebGLRenderBuffer;
             sys.systemRenderer = new WebGLRenderer();
             sys.canvasRenderer = new CanvasRenderer();

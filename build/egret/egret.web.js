@@ -4651,50 +4651,71 @@ var egret;
                     egret.$warn(1051);
                     renderMode = "webgl";
                 }
-                setRenderMode(renderMode);
-                var canvasScaleFactor = void 0;
-                if (options.canvasScaleFactor) {
-                    canvasScaleFactor = options.canvasScaleFactor;
-                }
-                else if (options.calculateCanvasScaleFactor) {
-                    canvasScaleFactor = options.calculateCanvasScaleFactor(egret.sys.canvasHitTestBuffer.context);
+                var startWebEngine_1 = function (finalRenderMode) {
+                    setRenderMode(finalRenderMode);
+                    var canvasScaleFactor;
+                    if (options.canvasScaleFactor) {
+                        canvasScaleFactor = options.canvasScaleFactor;
+                    }
+                    else if (options.calculateCanvasScaleFactor) {
+                        canvasScaleFactor = options.calculateCanvasScaleFactor(egret.sys.canvasHitTestBuffer.context);
+                    }
+                    else {
+                        //based on : https://github.com/jondavidjohn/hidpi-canvas-polyfill
+                        var context = egret.sys.canvasHitTestBuffer.context;
+                        var backingStore = context.backingStorePixelRatio ||
+                            context.webkitBackingStorePixelRatio ||
+                            context.mozBackingStorePixelRatio ||
+                            context.msBackingStorePixelRatio ||
+                            context.oBackingStorePixelRatio ||
+                            context.backingStorePixelRatio || 1;
+                        canvasScaleFactor = (window.devicePixelRatio || 1) / backingStore;
+                    }
+                    egret.sys.DisplayList.$canvasScaleFactor = canvasScaleFactor;
+                    var ticker = egret.ticker;
+                    startTicker(ticker);
+                    if (options.screenAdapter) {
+                        egret.sys.screenAdapter = options.screenAdapter;
+                    }
+                    else if (!egret.sys.screenAdapter) {
+                        egret.sys.screenAdapter = new egret.sys.DefaultScreenAdapter();
+                    }
+                    var list = document.querySelectorAll(".egret-player");
+                    var length = list.length;
+                    for (var i = 0; i < length; i++) {
+                        var container = list[i];
+                        var player = new web.WebPlayer(container, options);
+                        container["egret-player"] = player;
+                    }
+                    window.addEventListener("resize", function () {
+                        if (isNaN(resizeTimer)) {
+                            resizeTimer = window.setTimeout(doResize, 300);
+                        }
+                    });
+                };
+                if (renderMode == "webgpu") {
+                    if (typeof navigator !== "undefined" && navigator.gpu) {
+                        web.WebGPUUtils.checkWebGPUSupportAsync().then(function (supported) {
+                            if (!supported) {
+                                console.warn("WebGPU not available on this device, falling back to WebGL.");
+                            }
+                            startWebEngine_1(supported ? "webgpu" : "webgl");
+                        }).catch(function () {
+                            console.warn("WebGPU check failed, falling back to WebGL.");
+                            startWebEngine_1("webgl");
+                        });
+                    }
+                    else {
+                        startWebEngine_1("webgl");
+                    }
                 }
                 else {
-                    //based on : https://github.com/jondavidjohn/hidpi-canvas-polyfill
-                    var context = egret.sys.canvasHitTestBuffer.context;
-                    var backingStore = context.backingStorePixelRatio ||
-                        context.webkitBackingStorePixelRatio ||
-                        context.mozBackingStorePixelRatio ||
-                        context.msBackingStorePixelRatio ||
-                        context.oBackingStorePixelRatio ||
-                        context.backingStorePixelRatio || 1;
-                    canvasScaleFactor = (window.devicePixelRatio || 1) / backingStore;
+                    startWebEngine_1(renderMode);
                 }
-                egret.sys.DisplayList.$canvasScaleFactor = canvasScaleFactor;
-                var ticker_1 = egret.ticker;
-                startTicker(ticker_1);
-                if (options.screenAdapter) {
-                    egret.sys.screenAdapter = options.screenAdapter;
-                }
-                else if (!egret.sys.screenAdapter) {
-                    egret.sys.screenAdapter = new egret.sys.DefaultScreenAdapter();
-                }
-                var list = document.querySelectorAll(".egret-player");
-                var length_1 = list.length;
-                for (var i = 0; i < length_1; i++) {
-                    var container = list[i];
-                    var player = new web.WebPlayer(container, options);
-                    container["egret-player"] = player;
-                }
-                window.addEventListener("resize", function () {
-                    if (isNaN(resizeTimer)) {
-                        resizeTimer = window.setTimeout(doResize, 300);
-                    }
-                });
             }
         }
         /**
-         * 设置渲染模式。"auto","webgl","canvas"
+         * 设置渲染模式。"auto","webgpu","webgl","canvas"
          * @param renderMode
          */
         function setRenderMode(renderMode) {
@@ -4707,7 +4728,7 @@ var egret;
                 egret.sys.canvasHitTestBuffer = new web.CanvasRenderBuffer(3, 3);
                 egret.Capabilities["renderMode" + ""] = "webgpu";
             }
-            else if (renderMode == "webgl" && egret.WebGLUtils.checkCanUseWebGL()) {
+            else if ((renderMode == "webgl" || renderMode == "webgpu") && egret.WebGLUtils.checkCanUseWebGL()) {
                 egret.sys.RenderBuffer = web.WebGLRenderBuffer;
                 egret.sys.systemRenderer = new web.WebGLRenderer();
                 egret.sys.canvasRenderer = new egret.CanvasRenderer();
@@ -5178,8 +5199,8 @@ var egret;
                 }
                 search = search.slice(1);
                 var searchArr = search.split("&");
-                var length_2 = searchArr.length;
-                for (var i = 0; i < length_2; i++) {
+                var length_1 = searchArr.length;
+                for (var i = 0; i < length_1; i++) {
                     var str = searchArr[i];
                     var arr = str.split("=");
                     if (arr[0] == key) {
@@ -6688,7 +6709,7 @@ var egret;
             */
             WebGLRenderContext.prototype.checkCompressedTextureInternalFormat = function (supportedCompressedTextureInfo, internalFormat) {
                 //width: number, height: number max ?
-                for (var i = 0, length_3 = supportedCompressedTextureInfo.length; i < length_3; ++i) {
+                for (var i = 0, length_2 = supportedCompressedTextureInfo.length; i < length_2; ++i) {
                     var ss = supportedCompressedTextureInfo[i];
                     // const formats = ss._COMPRESSED_TEXTURE_FORMATS_;
                     // for (let j = 0, length = formats.length; j < length; ++j) {
@@ -6697,7 +6718,7 @@ var egret;
                     //     }
                     // }
                     var supportedFormats = ss.supportedFormats;
-                    for (var j = 0, length_4 = supportedFormats.length; j < length_4; ++j) {
+                    for (var j = 0, length_3 = supportedFormats.length; j < length_3; ++j) {
                         if (supportedFormats[j][1] === internalFormat) {
                             return true;
                         }
@@ -6712,11 +6733,11 @@ var egret;
                 if (!debugLogCompressedTextureNotSupported[internalFormat]) {
                     debugLogCompressedTextureNotSupported[internalFormat] = true;
                     egret.log('internalFormat = ' + internalFormat + ':' + ('0x' + internalFormat.toString(16)) + ', the current hardware does not support the corresponding compression format.');
-                    for (var i = 0, length_5 = supportedCompressedTextureInfo.length; i < length_5; ++i) {
+                    for (var i = 0, length_4 = supportedCompressedTextureInfo.length; i < length_4; ++i) {
                         var ss = supportedCompressedTextureInfo[i];
                         if (ss.supportedFormats.length > 0) {
                             egret.log('support = ' + ss.extensionName);
-                            for (var j = 0, length_6 = ss.supportedFormats.length; j < length_6; ++j) {
+                            for (var j = 0, length_5 = ss.supportedFormats.length; j < length_5; ++j) {
                                 var tp = ss.supportedFormats[j];
                                 egret.log(tp[0] + ' : ' + tp[1] + ' : ' + ('0x' + tp[1].toString(16)));
                             }
@@ -7947,8 +7968,8 @@ var egret;
                     if (web.renderBufferPool.length > 6) {
                         web.renderBufferPool.length = 6;
                     }
-                    var length_7 = web.renderBufferPool.length;
-                    for (var i = 0; i < length_7; i++) {
+                    var length_6 = web.renderBufferPool.length;
+                    for (var i = 0; i < length_6; i++) {
                         web.renderBufferPool[i].resize(0, 0);
                     }
                 }
@@ -8015,8 +8036,8 @@ var egret;
                         //绘制排序
                         displayObject.sortChildren();
                     }
-                    var length_8 = children.length;
-                    for (var i = 0; i < length_8; i++) {
+                    var length_7 = children.length;
+                    for (var i = 0; i < length_7; i++) {
                         var child = children[i];
                         var offsetX2 = void 0;
                         var offsetY2 = void 0;
@@ -8485,8 +8506,8 @@ var egret;
                 }
                 var children = displayObject.$children;
                 if (children) {
-                    var length_9 = children.length;
-                    for (var i = 0; i < length_9; i++) {
+                    var length_8 = children.length;
+                    for (var i = 0; i < length_8; i++) {
                         var child = children[i];
                         switch (child.$renderMode) {
                             case 1 /* NONE */:
@@ -8734,7 +8755,7 @@ var egret;
                     var textBlocks = null;
                     var tb = null;
                     var page = null;
-                    for (var i = 0, length_10 = drawCommands.length; i < length_10; ++i) {
+                    for (var i = 0, length_9 = drawCommands.length; i < length_9; ++i) {
                         cmd = drawCommands[i];
                         anchorX = cmd.anchorX;
                         anchorY = cmd.anchorY;
@@ -9339,7 +9360,7 @@ var egret;
                 }
                 //找到最合适的
                 var _sortLines = this._sortLines;
-                for (var i = 0, length_11 = _sortLines.length; i < length_11; ++i) {
+                for (var i = 0, length_10 = _sortLines.length; i < length_10; ++i) {
                     var line = _sortLines[i];
                     if (!line.isCapacityOf(textBlock)) {
                         continue;
@@ -9356,7 +9377,7 @@ var egret;
                 }
                 //现有的page中插入
                 var _pages = this._pages;
-                for (var i = 0, length_12 = _pages.length; i < length_12; ++i) {
+                for (var i = 0, length_11 = _pages.length; i < length_11; ++i) {
                     var page = _pages[i];
                     if (page.addLine(newLine)) {
                         return [page, newLine];
@@ -9677,7 +9698,7 @@ var egret;
                 var labelString = '';
                 var labelFormat = {};
                 var resultAsRenderTextBlocks = [];
-                for (var i = 0, length_13 = drawData.length; i < length_13; i += offset) {
+                for (var i = 0, length_12 = drawData.length; i < length_12; i += offset) {
                     anchorX = drawData[i + 0];
                     anchorY = drawData[i + 1];
                     labelString = drawData[i + 2];
@@ -10676,6 +10697,8 @@ var egret;
                 this.vertexGPUBuffer = null;
                 this.indexGPUBuffer = null;
                 this.uniformBuffer = null;
+                this._projectionScratch = new Float32Array(2);
+                this._dynamicOffsetScratch = [0];
                 // ===== 滤镜专用uniform缓冲（按256字节对齐分槽，避免同帧多滤镜互相覆写） =====
                 this.filterUniformBuffer = null;
                 this.filterUniformSlot = 0;
@@ -10691,11 +10714,10 @@ var egret;
                 this.textureViewCache = new Map();
                 this._defaultEmptyTexture = null;
                 this._defaultEmptyTextureView = null;
-                // ===== BindGroup缓存（减少每帧GC压力）=====
+                // ===== BindGroup跨帧缓存（配合Dynamic Uniform Offset避免每DrawCall重建）=====
                 this._primitiveBindGroup = null;
-                this._textureBindGroupCache = new Map();
-                this._bindGroupCacheFrameId = 0;
-                this._currentFrameId = 0;
+                this._textureBindGroupLinear = new Map();
+                this._textureBindGroupNearest = new Map();
                 // ===== 当前滤镜 =====
                 this.$filter = null;
                 // ===== 当前混合模式 =====
@@ -10703,6 +10725,7 @@ var egret;
                 // ===== 初始化状态 =====
                 this._initialized = false;
                 this._initPromise = null;
+                this.deviceEpoch = 0;
                 // ===================== 顶点缓冲布局 =====================
                 this.vertexBufferLayout = {
                     arrayStride: 20,
@@ -10783,6 +10806,19 @@ var egret;
                                 if (!this.device) {
                                     throw new Error('Failed to create WebGPU device');
                                 }
+                                // 设备代数递增并清理上一代device绑定的缓存
+                                this.deviceEpoch++;
+                                this.textureViewCache.clear();
+                                this._textureBindGroupLinear.clear();
+                                this._textureBindGroupNearest.clear();
+                                this._primitiveBindGroup = null;
+                                this.pipelineCache = {};
+                                this.shaderModuleCache = {};
+                                this.samplerCache = {};
+                                this.bindGroupLayoutCache = {};
+                                this.pipelineLayoutCache = {};
+                                this.texturesToDestroy.length = 0;
+                                this.tempBuffersToDestroy.length = 0;
                                 // 设备丢失处理
                                 this.device.lost.then(function (info) {
                                     console.error('WebGPU device lost:', info.message, 'reason:', info.reason);
@@ -10817,6 +10853,7 @@ var egret;
                                 this.createFilterPipelines();
                                 // 创建默认空纹理
                                 this.createDefaultEmptyTexture();
+                                this.contextLost = false;
                                 this._initialized = true;
                                 return [3 /*break*/, 4];
                             case 3:
@@ -10861,9 +10898,9 @@ var egret;
                     size: maxIndexBytes,
                     usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
                 });
-                // uniform buffer: projectionVector(2 floats) + padding，对齐到256字节
+                // 投影uniform buffer（256字节动态偏移 * 64槽 = 16KB，支持单次submit跨多RenderTarget切换投影）
                 this.uniformBuffer = this.device.createBuffer({
-                    size: 256,
+                    size: WebGPURenderContext.PROJECTION_UNIFORM_STRIDE * WebGPURenderContext.PROJECTION_UNIFORM_MAX_SLOTS,
                     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
                 });
                 // 滤镜专用分槽uniform buffer（256字节 * 64槽 = 16KB）
@@ -10916,18 +10953,18 @@ var egret;
             };
             // ===================== BindGroup布局 =====================
             WebGPURenderContext.prototype.createBindGroupLayouts = function () {
-                // group(0) texture管线布局：uniform + sampler + texture
+                // group(0) texture管线布局：动态偏移uniform + sampler + texture
                 this.bindGroupLayoutCache['texture'] = this.device.createBindGroupLayout({
                     entries: [
-                        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
+                        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform', hasDynamicOffset: true } },
                         { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
                         { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
                     ]
                 });
-                // group(0) primitive管线布局：仅uniform
+                // group(0) primitive管线布局：动态偏移uniform
                 this.bindGroupLayoutCache['primitive'] = this.device.createBindGroupLayout({
                     entries: [
-                        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
+                        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform', hasDynamicOffset: true } },
                     ]
                 });
                 // group(1) filter uniform布局：单一uniform buffer（用于colorTransform/blur/glow）
@@ -10936,10 +10973,10 @@ var egret;
                         { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
                     ]
                 });
-                // group(0) ETC alpha mask纹理布局：uniform + sampler + texture + alphaMaskSampler + alphaMaskTexture
+                // group(0) ETC alpha mask纹理布局：动态偏移uniform + sampler + texture + alphaMaskSampler + alphaMaskTexture
                 this.bindGroupLayoutCache['texture_etc_alpha'] = this.device.createBindGroupLayout({
                     entries: [
-                        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
+                        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform', hasDynamicOffset: true } },
                         { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
                         { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
                         { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
@@ -11227,8 +11264,9 @@ var egret;
             /**
              * 根据filter类型获取对应的pipeline
              */
-            WebGPURenderContext.prototype.getFilterPipeline = function (filter, useStencil) {
+            WebGPURenderContext.prototype.getFilterPipeline = function (filter, useStencil, blendMode) {
                 if (useStencil === void 0) { useStencil = false; }
+                if (blendMode === void 0) { blendMode = "source-over"; }
                 var shaderName;
                 if (filter.type === "colorTransform") {
                     shaderName = 'colorTransform_frag';
@@ -11241,18 +11279,42 @@ var egret;
                 }
                 else {
                     // custom or unknown: fall back to texture pipeline
-                    return this.getTexturePipeline("source-over", useStencil);
+                    return this.getTexturePipeline(blendMode, useStencil);
                 }
-                var key = 'filter_' + shaderName + (useStencil ? '_stencil' : '');
+                var validBlend = WebGPURenderContext.blendModesForGPU[blendMode] ? blendMode : "source-over";
+                var key = validBlend === "source-over"
+                    ? ('filter_' + shaderName + (useStencil ? '_stencil' : ''))
+                    : ('filter_' + shaderName + '_' + validBlend + (useStencil ? '_stencil' : ''));
                 var pipeline = this.pipelineCache[key];
-                // 如果找不到Pipeline，尝试不带stencil的版本作为备选
-                if (!pipeline && useStencil) {
-                    key = 'filter_' + shaderName;
-                    pipeline = this.pipelineCache[key];
+                if (!pipeline && this.device && this.shaderModuleCache[shaderName]) {
+                    var desc = {
+                        layout: this.pipelineLayoutCache['filter'],
+                        vertex: {
+                            module: this.shaderModuleCache['default_vert'],
+                            entryPoint: 'main',
+                            buffers: [this.vertexBufferLayout],
+                        },
+                        fragment: {
+                            module: this.shaderModuleCache[shaderName],
+                            entryPoint: 'main',
+                            targets: [{ format: this.preferredFormat, blend: WebGPURenderContext.blendModesForGPU[validBlend] }],
+                        },
+                        primitive: { topology: 'triangle-list', cullMode: 'none' },
+                    };
+                    if (useStencil) {
+                        desc.depthStencil = {
+                            format: 'depth24plus-stencil8',
+                            depthWriteEnabled: false,
+                            depthCompare: 'always',
+                            stencilFront: { compare: 'equal', failOp: 'keep', depthFailOp: 'keep', passOp: 'keep' },
+                            stencilBack: { compare: 'equal', failOp: 'keep', depthFailOp: 'keep', passOp: 'keep' },
+                        };
+                    }
+                    pipeline = this.device.createRenderPipeline(desc);
+                    this.pipelineCache[key] = pipeline;
                 }
-                // 如果仍然找不到，使用纹理管线作为最后备选
                 if (!pipeline) {
-                    pipeline = this.getTexturePipeline("source-over", useStencil);
+                    pipeline = this.getTexturePipeline(validBlend, useStencil);
                 }
                 return pipeline;
             };
@@ -11359,6 +11421,7 @@ var egret;
                     format: this.preferredFormat,
                     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
                 });
+                this._defaultEmptyTexture["_deviceEpoch"] = this.deviceEpoch;
                 this._defaultEmptyTextureView = this._defaultEmptyTexture.createView();
                 var canvas = egret.sys.createCanvas(size, size);
                 var ctx = egret.sys.getContext2d(canvas);
@@ -11379,52 +11442,39 @@ var egret;
             });
             // ===================== BindGroup 缓存 =====================
             /**
-             * 获取或创建primitive bind group（仅包含uniform buffer，每帧不变）
+             * 获取或创建primitive bind group（基于动态偏移uniform，单device生命周期内永久复用）
              */
             WebGPURenderContext.prototype.getPrimitiveBindGroup = function () {
                 if (!this._primitiveBindGroup) {
                     this._primitiveBindGroup = this.device.createBindGroup({
                         layout: this.bindGroupLayoutCache['primitive'],
                         entries: [
-                            { binding: 0, resource: { buffer: this.uniformBuffer } },
+                            { binding: 0, resource: { buffer: this.uniformBuffer, offset: 0, size: 16 } },
                         ]
                     });
                 }
                 return this._primitiveBindGroup;
             };
             /**
-             * 投影参数变化时使primitive bind group失效
-             */
-            WebGPURenderContext.prototype.invalidatePrimitiveBindGroup = function () {
-                this._primitiveBindGroup = null;
-            };
-            /**
-             * 获取纹理bind group（按纹理+采样器组合缓存）
+             * 获取或创建纹理bind group（按纹理+采样模式跨帧缓存，纹理销毁时通过deleteGPUTexture清理）
              */
             WebGPURenderContext.prototype.getTextureBindGroup = function (texture, smoothing) {
-                // 每帧开始时清空缓存（因为投影uniform可能变化）
-                if (this._bindGroupCacheFrameId !== this._currentFrameId) {
-                    this._textureBindGroupCache.clear();
-                    this._bindGroupCacheFrameId = this._currentFrameId;
+                var useLinear = smoothing !== false;
+                var cache = useLinear ? this._textureBindGroupLinear : this._textureBindGroupNearest;
+                var bindGroup = cache.get(texture);
+                if (!bindGroup) {
+                    var sampler = useLinear ? this.samplerCache['linear'] : this.samplerCache['nearest'];
+                    var textureView = this.getTextureView(texture);
+                    bindGroup = this.device.createBindGroup({
+                        layout: this.bindGroupLayoutCache['texture'],
+                        entries: [
+                            { binding: 0, resource: { buffer: this.uniformBuffer, offset: 0, size: 16 } },
+                            { binding: 1, resource: sampler },
+                            { binding: 2, resource: textureView },
+                        ]
+                    });
+                    cache.set(texture, bindGroup);
                 }
-                // 用纹理的label/id + smoothing 作为缓存key
-                // GPUTexture没有稳定id，用对象引用做Map key更高效
-                var sampler = smoothing !== false ?
-                    this.samplerCache['linear'] : this.samplerCache['nearest'];
-                var textureView = this.getTextureView(texture);
-                // 简单hash: 使用纹理的引用+smoothing
-                var key = (smoothing !== false ? 'L' : 'N') + '_' + textureView.label;
-                // 由于label可能为空，改用纹理+采样器方式
-                // 考虑到性能，对于高频调用的场景直接创建即可，
-                // 但对于连续相同纹理的批次合并，DrawCmdManager已经处理了
-                var bindGroup = this.device.createBindGroup({
-                    layout: this.bindGroupLayoutCache['texture'],
-                    entries: [
-                        { binding: 0, resource: { buffer: this.uniformBuffer } },
-                        { binding: 1, resource: sampler },
-                        { binding: 2, resource: textureView },
-                    ]
-                });
                 return bindGroup;
             };
             // ===================== Buffer 栈管理 =====================
@@ -11481,7 +11531,8 @@ var egret;
                     this._defaultEmptyTextureView = null;
                 }
                 this.textureViewCache.clear();
-                this._textureBindGroupCache.clear();
+                this._textureBindGroupLinear.clear();
+                this._textureBindGroupNearest.clear();
                 this._primitiveBindGroup = null;
                 this._initialized = false;
                 if (this.device) {
@@ -11503,7 +11554,7 @@ var egret;
                     // RenderTarget 纹理（RenderTexture / cacheAsBitmap）
                     gpuTexture = image["texture"] || image.source["texture"];
                 }
-                else if (image["gpuTexture"]) {
+                else if (image["gpuTexture"] && image["gpuTexture"]["_deviceEpoch"] === this.deviceEpoch) {
                     gpuTexture = image["gpuTexture"];
                 }
                 else if (!image.source) {
@@ -11527,7 +11578,7 @@ var egret;
                     // RenderTarget 纹理（RenderTexture / cacheAsBitmap）
                     gpuTexture = image["texture"] || image.source["texture"];
                 }
-                else if (image["gpuTexture"]) {
+                else if (image["gpuTexture"] && image["gpuTexture"]["_deviceEpoch"] === this.deviceEpoch) {
                     gpuTexture = image["gpuTexture"];
                 }
                 else if (!image.source) {
@@ -11679,8 +11730,9 @@ var egret;
                         GPUTextureUsage.COPY_DST |
                         GPUTextureUsage.RENDER_ATTACHMENT,
                 });
-                // 标记纹理为预乘alpha，与WebGL行为保持一致
+                // 标记纹理为预乘alpha，与WebGL行为保持一致，并记录所属device代数
                 texture[egret.UNPACK_PREMULTIPLY_ALPHA_WEBGL] = true;
+                texture["_deviceEpoch"] = this.deviceEpoch;
                 // HTMLImageElement 需要确保已加载，其余外部图像源（HTMLCanvasElement / ImageBitmap / OffscreenCanvas 等）直接上传
                 if (source instanceof HTMLImageElement) {
                     if (source.complete && source.naturalWidth > 0 && source.naturalHeight > 0) {
@@ -11733,6 +11785,9 @@ var egret;
             WebGPURenderContext.prototype.getGPUTexture = function (bitmapData) {
                 if (!bitmapData)
                     return null;
+                if (bitmapData["gpuTexture"] && bitmapData["gpuTexture"]["_deviceEpoch"] !== this.deviceEpoch) {
+                    bitmapData["gpuTexture"] = null;
+                }
                 if (!bitmapData["gpuTexture"]) {
                     if (bitmapData.format == "image" && !bitmapData.hasCompressed2d()) {
                         bitmapData["gpuTexture"] = this.createTexture(bitmapData);
@@ -11770,6 +11825,8 @@ var egret;
                 if (!texture)
                     return;
                 this.textureViewCache.delete(texture);
+                this._textureBindGroupLinear.delete(texture);
+                this._textureBindGroupNearest.delete(texture);
                 // 不立即销毁，改为延迟销毁
                 // 在下一帧的初始化时批量销毁所有待销毁的纹理
                 if (this.texturesToDestroy.indexOf(texture) === -1) {
@@ -11835,28 +11892,27 @@ var egret;
             };
             /**
              * 开始一个新的render pass
-             * 根据是否需要stencil来决定是否附加depthStencil attachment
+             * 仅在attachDepthStencil为true时按需创建并附加depth24plus-stencil8，避免无遮罩渲染目标的显存与带宽开销
              */
-            WebGPURenderContext.prototype.beginRenderPass = function (commandEncoder, colorView, loadOp, clearStencil) {
+            WebGPURenderContext.prototype.beginRenderPass = function (commandEncoder, colorView, loadOp, attachDepthStencil, clearStencil) {
+                if (attachDepthStencil === void 0) { attachDepthStencil = false; }
                 if (clearStencil === void 0) { clearStencil = false; }
                 var depthStencilAttachment = undefined;
-                var renderTarget = this.getCurrentRenderTarget();
-                // 为了保持Pipeline和RenderPass的附件状态一致，始终尝试附加depthStencil
-                // 即使当前没有stencil mask，也预先创建depth-stencil纹理以保持一致的attachment state
-                if (renderTarget) {
-                    // 始终启用stencil以保证Pipeline兼容性
-                    // enabledStencil会确保depthStencil的尺寸与renderTarget一致
-                    renderTarget.enabledStencil();
-                    var dsView = renderTarget.getDepthStencilTextureView();
-                    if (dsView) {
-                        depthStencilAttachment = {
-                            view: dsView,
-                            depthLoadOp: 'load',
-                            depthStoreOp: 'store',
-                            stencilLoadOp: clearStencil ? 'clear' : 'load',
-                            stencilStoreOp: 'store',
-                            stencilClearValue: 0,
-                        };
+                if (attachDepthStencil) {
+                    var renderTarget = this.getCurrentRenderTarget();
+                    if (renderTarget) {
+                        renderTarget.enabledStencil();
+                        var dsView = renderTarget.getDepthStencilTextureView();
+                        if (dsView) {
+                            depthStencilAttachment = {
+                                view: dsView,
+                                depthLoadOp: 'load',
+                                depthStoreOp: 'store',
+                                stencilLoadOp: clearStencil ? 'clear' : 'load',
+                                stencilStoreOp: 'store',
+                                stencilClearValue: 0,
+                            };
+                        }
                     }
                 }
                 var renderPassDescriptor = {
@@ -11877,6 +11933,7 @@ var egret;
                 return pass;
             };
             WebGPURenderContext.prototype.$drawWebGPU = function () {
+                var _this = this;
                 if (this.drawCmdManager.drawDataLen == 0 || this.contextLost || !this._initialized) {
                     return;
                 }
@@ -11903,7 +11960,6 @@ var egret;
                         this.drawCmdManager.drawDataLen++;
                     }
                 }
-                this._currentFrameId++;
                 var vertices = this.vao.getVertices();
                 if (vertices.byteLength > 0) {
                     // WebGPU 规定 writeBuffer 长度必须是 4 的倍数
@@ -11929,27 +11985,50 @@ var egret;
                 }
                 var length = this.drawCmdManager.drawDataLen;
                 var offset = 0;
-                // 使用单一commandEncoder减少submit次数
+                // 使用单一commandEncoder记录全部RenderPass，帧末一次性queue.submit()
                 var commandEncoder = this.device.createCommandEncoder();
                 var renderPassEncoder = null;
                 var currentTargetView = null;
                 // 缓存本帧的canvas纹理视图，避免重复创建
                 var canvasTextureView = null;
-                // 缓存每个render target的primitive bind group
-                var currentPrimitiveBindGroup = null;
-                // 缓存投影写入状态，避免重复writeBuffer
-                var lastProjectionX = NaN;
-                var lastProjectionY = NaN;
-                // 跟踪当前RenderPass是否有depthStencil attachment，以选择兼容的Pipeline
+                // 跨帧复用的primitive bind group
+                var primitiveBindGroup = this.getPrimitiveBindGroup();
+                // 本次flush内按(projectionX, projectionY)去重分配256字节动态偏移槽位
+                var projectionOffsets = {};
+                var projectionSlotCount = 0;
+                var currentProjectionOffset = 0;
+                // 跟踪当前RenderPass是否附加了depthStencil，以选择匹配的Pipeline
                 var currentRenderPassHasDepthStencil = false;
+                var allocateProjectionOffset = function (projX, projY) {
+                    var key = projX + "_" + projY;
+                    var slotOffset = projectionOffsets[key];
+                    if (slotOffset === undefined) {
+                        if (projectionSlotCount >= WebGPURenderContext.PROJECTION_UNIFORM_MAX_SLOTS) {
+                            if (renderPassEncoder) {
+                                renderPassEncoder.end();
+                                renderPassEncoder = null;
+                            }
+                            _this.device.queue.submit([commandEncoder.finish()]);
+                            commandEncoder = _this.device.createCommandEncoder();
+                            projectionOffsets = {};
+                            projectionSlotCount = 0;
+                        }
+                        slotOffset = projectionSlotCount * WebGPURenderContext.PROJECTION_UNIFORM_STRIDE;
+                        projectionOffsets[key] = slotOffset;
+                        projectionSlotCount++;
+                        _this._projectionScratch[0] = projX;
+                        _this._projectionScratch[1] = projY;
+                        _this.device.queue.writeBuffer(_this.uniformBuffer, slotOffset, _this._projectionScratch);
+                    }
+                    return slotOffset;
+                };
                 for (var i = 0; i < length; i++) {
                     var data = this.drawCmdManager.drawData[i];
                     switch (data.type) {
                         case 7 /* ACT_BUFFER */: {
-                            // 关键修复：在使用 RenderTarget 之前，确保其所有纹理的尺寸都是最新的
-                            // 特别是 depthStencil 纹理，它可能因为 resize 操作而尺寸不匹配
                             var bufferWidth = void 0;
                             var bufferHeight = void 0;
+                            var needStencil = data.buffer.stencilHandleCount > 0;
                             if (data.buffer.root) {
                                 var canvasTexture = this.canvasContext.getCurrentTexture();
                                 bufferWidth = canvasTexture.width;
@@ -11963,21 +12042,21 @@ var egret;
                                         data.buffer.rootRenderTarget.resize(bufferWidth, bufferHeight);
                                     }
                                 }
-                                // root 也必须确保 DepthStencil 尺寸与当前 Canvas 尺寸一致
-                                data.buffer.rootRenderTarget.ensureDepthStencilSize();
+                                if (needStencil) {
+                                    data.buffer.rootRenderTarget.ensureDepthStencilSize();
+                                }
                             }
                             else {
-                                data.buffer.rootRenderTarget.ensureDepthStencilSize();
+                                if (needStencil) {
+                                    data.buffer.rootRenderTarget.ensureDepthStencilSize();
+                                }
                                 bufferWidth = data.buffer.rootRenderTarget.width;
                                 bufferHeight = data.buffer.rootRenderTarget.height;
                             }
-                            // 结束前一个render pass（不submit，保持在同一commandEncoder）
+                            // 结束前一个render pass（不submit，所有RenderPass复用同一commandEncoder）
                             if (renderPassEncoder) {
                                 renderPassEncoder.end();
-                                // 不在此处submit，让所有命令在同一encoder中批量执行
-                                // 但需要新的encoder因为WebGPU规定一个encoder只能finish一次
-                                this.device.queue.submit([commandEncoder.finish()]);
-                                commandEncoder = this.device.createCommandEncoder();
+                                renderPassEncoder = null;
                             }
                             this.activatedBuffer = data.buffer;
                             var targetView = void 0;
@@ -11994,54 +12073,36 @@ var egret;
                             }
                             currentTargetView = targetView;
                             this.onResize(bufferWidth, bufferHeight);
-                            // 仅在投影参数变化时写入uniform buffer
-                            if (lastProjectionX !== this.projectionX || lastProjectionY !== this.projectionY) {
-                                lastProjectionX = this.projectionX;
-                                lastProjectionY = this.projectionY;
-                                this.device.queue.writeBuffer(this.uniformBuffer, 0, new Float32Array([this.projectionX, this.projectionY]));
-                                // 投影变化时需要重建primitive bind group
-                                currentPrimitiveBindGroup = null;
-                                this.invalidatePrimitiveBindGroup();
-                            }
-                            renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'load');
-                            // beginRenderPass现在总是附加depthStencil以保证Pipeline兼容性
-                            currentRenderPassHasDepthStencil = true;
+                            currentProjectionOffset = allocateProjectionOffset(this.projectionX, this.projectionY);
+                            this._dynamicOffsetScratch[0] = currentProjectionOffset;
+                            renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'load', needStencil, false);
+                            currentRenderPassHasDepthStencil = needStencil;
                             data.buffer.restoreStencil();
                             data.buffer.restoreScissor();
                             break;
                         }
                         case 0 /* TEXTURE */: {
                             var indexCount = data.count * 3;
-                            if (!renderPassEncoder || !data.texture) {
+                            if (!renderPassEncoder || !data.texture ||
+                                (data.texture["_deviceEpoch"] !== undefined && data.texture["_deviceEpoch"] !== this.deviceEpoch)) {
                                 offset += indexCount;
                                 break;
                             }
                             var filter = data.filter;
-                            // 所有RenderPass现在都有depthStencil attachment，所以总是使用stencil变体的Pipeline
-                            var stencil = true;
+                            var stencil = currentRenderPassHasDepthStencil;
+                            var textureBindGroup = this.getTextureBindGroup(data.texture, data.texture["smoothing"] !== false);
+                            this._dynamicOffsetScratch[0] = currentProjectionOffset;
                             if (filter && (filter.type === "colorTransform" || filter.type === "blurX" ||
                                 filter.type === "blurY" || filter.type === "glow")) {
-                                // 使用filter-specific pipeline
-                                var pipeline = this.getFilterPipeline(filter, stencil);
+                                // 使用filter-specific pipeline（支持当前blendMode）
+                                var pipeline = this.getFilterPipeline(filter, stencil, this.currentBlendMode);
                                 if (!pipeline) {
                                     console.warn('getFilterPipeline returned null for filter type:', filter.type, 'stencil:', stencil);
                                     offset += indexCount;
                                     break;
                                 }
                                 renderPassEncoder.setPipeline(pipeline);
-                                // group(0): texture bind group
-                                var textureView = this.getTextureView(data.texture);
-                                var sampler = data.texture["smoothing"] === false ?
-                                    this.samplerCache['nearest'] : this.samplerCache['linear'];
-                                var textureBindGroup = this.device.createBindGroup({
-                                    layout: this.bindGroupLayoutCache['texture'],
-                                    entries: [
-                                        { binding: 0, resource: { buffer: this.uniformBuffer } },
-                                        { binding: 1, resource: sampler },
-                                        { binding: 2, resource: textureView },
-                                    ]
-                                });
-                                renderPassEncoder.setBindGroup(0, textureBindGroup);
+                                renderPassEncoder.setBindGroup(0, textureBindGroup, this._dynamicOffsetScratch);
                                 // group(1): filter uniform bind group
                                 var filterBindGroup = this.createFilterBindGroup(filter, data.textureWidth || 1, data.textureHeight || 1);
                                 if (filterBindGroup) {
@@ -12055,18 +12116,7 @@ var egret;
                                 // 标准纹理管线
                                 var pipeline = this.getTexturePipeline(this.currentBlendMode, stencil);
                                 renderPassEncoder.setPipeline(pipeline);
-                                var textureView = this.getTextureView(data.texture);
-                                var sampler = data.texture["smoothing"] === false ?
-                                    this.samplerCache['nearest'] : this.samplerCache['linear'];
-                                var bindGroup = this.device.createBindGroup({
-                                    layout: this.bindGroupLayoutCache['texture'],
-                                    entries: [
-                                        { binding: 0, resource: { buffer: this.uniformBuffer } },
-                                        { binding: 1, resource: sampler },
-                                        { binding: 2, resource: textureView },
-                                    ]
-                                });
-                                renderPassEncoder.setBindGroup(0, bindGroup);
+                                renderPassEncoder.setBindGroup(0, textureBindGroup, this._dynamicOffsetScratch);
                                 if (stencil) {
                                     renderPassEncoder.setStencilReference(this.activatedBuffer.stencilHandleCount);
                                 }
@@ -12084,15 +12134,11 @@ var egret;
                                 offset += indexCount;
                                 break;
                             }
-                            // 所有RenderPass现在都有depthStencil attachment，所以总是使用stencil变体的Pipeline
-                            var stencil = true;
+                            var stencil = currentRenderPassHasDepthStencil;
                             var pipeline = this.getPrimitivePipeline(this.currentBlendMode, stencil);
                             renderPassEncoder.setPipeline(pipeline);
-                            // 使用缓存的primitive bind group
-                            if (!currentPrimitiveBindGroup) {
-                                currentPrimitiveBindGroup = this.getPrimitiveBindGroup();
-                            }
-                            renderPassEncoder.setBindGroup(0, currentPrimitiveBindGroup);
+                            this._dynamicOffsetScratch[0] = currentProjectionOffset;
+                            renderPassEncoder.setBindGroup(0, primitiveBindGroup, this._dynamicOffsetScratch);
                             if (stencil) {
                                 renderPassEncoder.setStencilReference(this.activatedBuffer.stencilHandleCount);
                             }
@@ -12110,15 +12156,12 @@ var egret;
                             }
                             var buffer = this.activatedBuffer;
                             var renderTarget = buffer.rootRenderTarget;
-                            // 惰性创建depth-stencil纹理
-                            renderTarget.enabledStencil();
-                            if (buffer.stencilHandleCount == 0) {
-                                // 首次push mask：需要重启render pass以附加depth-stencil
+                            if (!currentRenderPassHasDepthStencil || buffer.stencilHandleCount == 0) {
+                                // 首次push mask或当前pass未附加stencil：按需启用depth-stencil并在同一commandEncoder上切换pass
+                                renderTarget.enabledStencil();
+                                renderTarget.ensureDepthStencilSize();
                                 renderPassEncoder.end();
-                                this.device.queue.submit([commandEncoder.finish()]);
-                                commandEncoder = this.device.createCommandEncoder();
-                                renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'load', true);
-                                // beginRenderPass总是附加depthStencil
+                                renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'load', true, buffer.stencilHandleCount == 0);
                                 currentRenderPassHasDepthStencil = true;
                             }
                             var level = buffer.stencilHandleCount;
@@ -12127,10 +12170,8 @@ var egret;
                             var pushPipeline = this.pipelineCache['stencil_push'];
                             renderPassEncoder.setPipeline(pushPipeline);
                             renderPassEncoder.setStencilReference(level);
-                            if (!currentPrimitiveBindGroup) {
-                                currentPrimitiveBindGroup = this.getPrimitiveBindGroup();
-                            }
-                            renderPassEncoder.setBindGroup(0, currentPrimitiveBindGroup);
+                            this._dynamicOffsetScratch[0] = currentProjectionOffset;
+                            renderPassEncoder.setBindGroup(0, primitiveBindGroup, this._dynamicOffsetScratch);
                             var indexCount = data.count * 3;
                             renderPassEncoder.drawIndexed(indexCount, 1, offset);
                             offset += indexCount;
@@ -12144,16 +12185,12 @@ var egret;
                             var buffer = this.activatedBuffer;
                             buffer.stencilHandleCount--;
                             if (buffer.stencilHandleCount == 0) {
-                                // 所有mask已弹出：重启render pass，清除stencil缓冲
+                                // 所有mask已弹出：切回无depth-stencil的轻量render pass（同一commandEncoder，无需submit）
                                 var indexCount = data.count * 3;
                                 offset += indexCount;
                                 renderPassEncoder.end();
-                                this.device.queue.submit([commandEncoder.finish()]);
-                                commandEncoder = this.device.createCommandEncoder();
-                                // 清除stencil缓冲，确保后续的stencil测试使用正确的初始状态
-                                renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'load', true);
-                                // beginRenderPass总是附加depthStencil
-                                currentRenderPassHasDepthStencil = true;
+                                renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'load', false, false);
+                                currentRenderPassHasDepthStencil = false;
                             }
                             else {
                                 var level = buffer.stencilHandleCount;
@@ -12161,10 +12198,8 @@ var egret;
                                 var popPipeline = this.pipelineCache['stencil_pop'];
                                 renderPassEncoder.setPipeline(popPipeline);
                                 renderPassEncoder.setStencilReference(level + 1);
-                                if (!currentPrimitiveBindGroup) {
-                                    currentPrimitiveBindGroup = this.getPrimitiveBindGroup();
-                                }
-                                renderPassEncoder.setBindGroup(0, currentPrimitiveBindGroup);
+                                this._dynamicOffsetScratch[0] = currentProjectionOffset;
+                                renderPassEncoder.setBindGroup(0, primitiveBindGroup, this._dynamicOffsetScratch);
                                 var indexCount = data.count * 3;
                                 renderPassEncoder.drawIndexed(indexCount, 1, offset);
                                 offset += indexCount;
@@ -12178,18 +12213,24 @@ var egret;
                         case 5 /* RESIZE_TARGET */: {
                             data.buffer.rootRenderTarget.resize(data.width, data.height);
                             this.onResize(data.width, data.height);
+                            currentProjectionOffset = allocateProjectionOffset(this.projectionX, this.projectionY);
+                            this._dynamicOffsetScratch[0] = currentProjectionOffset;
                             // 防止修改当前正在执行的 RenderTarget 导致后续指令产生 CommandBuffer Invalid 错误
                             if (this.activatedBuffer === data.buffer && renderPassEncoder) {
                                 renderPassEncoder.end();
-                                data.buffer.rootRenderTarget.ensureDepthStencilSize();
+                                var needStencil = data.buffer.stencilHandleCount > 0;
+                                if (needStencil) {
+                                    data.buffer.rootRenderTarget.ensureDepthStencilSize();
+                                }
                                 if (data.buffer.root) {
-                                    currentTargetView = this.canvasContext.getCurrentTexture().createView();
+                                    canvasTextureView = this.canvasContext.getCurrentTexture().createView();
+                                    currentTargetView = canvasTextureView;
                                 }
                                 else {
                                     currentTargetView = data.buffer.rootRenderTarget.getTextureView();
                                 }
-                                renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'load');
-                                currentRenderPassHasDepthStencil = true;
+                                renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'load', needStencil, false);
+                                currentRenderPassHasDepthStencil = needStencil;
                             }
                             break;
                         }
@@ -12198,9 +12239,12 @@ var egret;
                                 if (renderPassEncoder) {
                                     renderPassEncoder.end();
                                 }
-                                renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'clear', true);
-                                // beginRenderPass总是附加depthStencil
-                                currentRenderPassHasDepthStencil = true;
+                                var needStencil = this.activatedBuffer.stencilHandleCount > 0;
+                                if (needStencil) {
+                                    this.activatedBuffer.rootRenderTarget.ensureDepthStencilSize();
+                                }
+                                renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'clear', needStencil, needStencil);
+                                currentRenderPassHasDepthStencil = needStencil;
                             }
                             break;
                         }
@@ -12352,6 +12396,8 @@ var egret;
                     alpha: { srcFactor: 'zero', dstFactor: 'src-alpha', operation: 'add' }
                 };
             };
+            WebGPURenderContext.PROJECTION_UNIFORM_STRIDE = 256;
+            WebGPURenderContext.PROJECTION_UNIFORM_MAX_SLOTS = 64;
             WebGPURenderContext.FILTER_UNIFORM_STRIDE = 256;
             WebGPURenderContext.FILTER_UNIFORM_MAX_SLOTS = 64;
             // ===== 混合模式映射 =====
@@ -12501,8 +12547,8 @@ var egret;
                     if (displayObject.sortableChildren && displayObject.$sortDirty) {
                         displayObject.sortChildren();
                     }
-                    var length_14 = children.length;
-                    for (var i = 0; i < length_14; i++) {
+                    var length_13 = children.length;
+                    for (var i = 0; i < length_13; i++) {
                         var child = children[i];
                         var offsetX2 = void 0;
                         var offsetY2 = void 0;
@@ -13110,6 +13156,10 @@ var egret;
                 height *= canvasScaleY;
                 var x = node.x * canvasScaleX;
                 var y = node.y * canvasScaleY;
+                if (node.$texture && node.$texture["_deviceEpoch"] !== buffer.context.deviceEpoch) {
+                    node.$texture = null;
+                    node.dirtyRender = true;
+                }
                 if (node.$canvasScaleX != canvasScaleX || node.$canvasScaleY != canvasScaleY) {
                     node.$canvasScaleX = canvasScaleX;
                     node.$canvasScaleY = canvasScaleY;
@@ -13182,6 +13232,10 @@ var egret;
                 var canvasScaleY = egret.sys.DisplayList.$canvasScaleY;
                 if (width * canvasScaleX < 1 || height * canvasScaleY < 1) {
                     canvasScaleX = canvasScaleY = 1;
+                }
+                if (node.$texture && node.$texture["_deviceEpoch"] !== buffer.context.deviceEpoch) {
+                    node.$texture = null;
+                    node.dirtyRender = true;
                 }
                 if (node.$canvasScaleX != canvasScaleX || node.$canvasScaleY != canvasScaleY) {
                     node.$canvasScaleX = canvasScaleX;
@@ -13999,6 +14053,11 @@ var egret;
                 if (!this.useFrameBuffer) {
                     return;
                 }
+                var context = web.WebGPURenderContext.getInstance();
+                if (this.texture && this.texture["_deviceEpoch"] !== context.deviceEpoch) {
+                    this.texture = null;
+                    this.textureView = null;
+                }
                 if (!this.texture) {
                     this.initFrameBuffer();
                 }
@@ -14007,21 +14066,23 @@ var egret;
              * 创建离屏渲染纹理
              */
             WebGPURenderTarget.prototype.initFrameBuffer = function () {
-                if (this.texture) {
+                var context = web.WebGPURenderContext.getInstance();
+                if (this.texture && this.texture["_deviceEpoch"] === context.deviceEpoch) {
                     return;
                 }
-                var device = web.WebGPURenderContext.getInstance().device;
+                var device = context.device;
                 if (!device) {
                     return;
                 }
                 this.texture = device.createTexture({
                     size: { width: this.width, height: this.height, depthOrArrayLayers: 1 },
-                    format: navigator.gpu.getPreferredCanvasFormat(),
+                    format: context.preferredFormat,
                     usage: GPUTextureUsage.RENDER_ATTACHMENT |
                         GPUTextureUsage.TEXTURE_BINDING |
                         GPUTextureUsage.COPY_SRC |
                         GPUTextureUsage.COPY_DST,
                 });
+                this.texture["_deviceEpoch"] = context.deviceEpoch;
                 this.textureView = this.texture.createView();
             };
             /**
@@ -14043,15 +14104,16 @@ var egret;
              */
             WebGPURenderTarget.prototype.ensureDepthStencilSize = function () {
                 if (this.depthStencilTexture) {
+                    var context = web.WebGPURenderContext.getInstance();
+                    if (this.depthStencilTexture["_deviceEpoch"] !== context.deviceEpoch) {
+                        this.depthStencilTexture = null;
+                        this.depthStencilTextureView = null;
+                        return;
+                    }
                     // 检查depthStencil的尺寸是否与renderTarget匹配
                     if (this.depthStencilTexture.width !== this.width || this.depthStencilTexture.height !== this.height) {
-                        // 尺寸不匹配，销毁旧的
-                        try {
-                            this.depthStencilTexture.destroy();
-                        }
-                        catch (e) {
-                            // 忽略销毁失败
-                        }
+                        // 尺寸不匹配，延迟销毁旧的
+                        context.deleteGPUTexture(this.depthStencilTexture);
                         this.depthStencilTexture = null;
                         this.depthStencilTextureView = null;
                     }
@@ -14086,10 +14148,11 @@ var egret;
              * 创建depth-stencil纹理
              */
             WebGPURenderTarget.prototype.createDepthStencilTexture = function () {
-                if (this.depthStencilTexture) {
+                var context = web.WebGPURenderContext.getInstance();
+                if (this.depthStencilTexture && this.depthStencilTexture["_deviceEpoch"] === context.deviceEpoch) {
                     return;
                 }
-                var device = web.WebGPURenderContext.getInstance().device;
+                var device = context.device;
                 if (!device) {
                     return;
                 }
@@ -14098,6 +14161,7 @@ var egret;
                     format: WebGPURenderTarget.DEPTH_STENCIL_FORMAT,
                     usage: GPUTextureUsage.RENDER_ATTACHMENT,
                 });
+                this.depthStencilTexture["_deviceEpoch"] = context.deviceEpoch;
                 this.depthStencilTextureView = this.depthStencilTexture.createView();
             };
             /**
@@ -14117,13 +14181,14 @@ var egret;
              * 销毁渲染目标
              */
             WebGPURenderTarget.prototype.dispose = function () {
+                var context = web.WebGPURenderContext.getInstance();
                 if (this.texture) {
-                    this.texture.destroy();
+                    context.deleteGPUTexture(this.texture);
                     this.texture = null;
                     this.textureView = null;
                 }
                 if (this.depthStencilTexture) {
-                    this.depthStencilTexture.destroy();
+                    context.deleteGPUTexture(this.depthStencilTexture);
                     this.depthStencilTexture = null;
                     this.depthStencilTextureView = null;
                 }

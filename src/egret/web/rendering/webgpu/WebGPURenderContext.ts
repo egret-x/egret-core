@@ -71,6 +71,10 @@ namespace egret.web {
         private vertexGPUBuffer: GPUBuffer = null;
         private indexGPUBuffer: GPUBuffer = null;
         private uniformBuffer: GPUBuffer = null;
+        private static readonly PROJECTION_UNIFORM_STRIDE = 256;
+        private static readonly PROJECTION_UNIFORM_MAX_SLOTS = 64;
+        private _projectionScratch: Float32Array = new Float32Array(2);
+        private _dynamicOffsetScratch: number[] = [0];
 
         // ===== 滤镜专用uniform缓冲（按256字节对齐分槽，避免同帧多滤镜互相覆写） =====
         private filterUniformBuffer: GPUBuffer = null;
@@ -92,11 +96,10 @@ namespace egret.web {
         public _defaultEmptyTexture: GPUTexture = null;
         private _defaultEmptyTextureView: GPUTextureView = null;
 
-        // ===== BindGroup缓存（减少每帧GC压力）=====
+        // ===== BindGroup跨帧缓存（配合Dynamic Uniform Offset避免每DrawCall重建）=====
         private _primitiveBindGroup: GPUBindGroup = null;
-        private _textureBindGroupCache: Map<string, GPUBindGroup> = new Map();
-        private _bindGroupCacheFrameId: number = 0;
-        private _currentFrameId: number = 0;
+        private _textureBindGroupLinear: Map<GPUTexture, GPUBindGroup> = new Map();
+        private _textureBindGroupNearest: Map<GPUTexture, GPUBindGroup> = new Map();
 
         // ===== 混合模式映射 =====
         public static blendModesForGPU: { [key: string]: GPUBlendState } = null;
@@ -110,6 +113,7 @@ namespace egret.web {
         // ===== 初始化状态 =====
         public _initialized: boolean = false;
         private _initPromise: Promise<void> = null;
+        public deviceEpoch: number = 0;
 
         public constructor(width?: number, height?: number) {
             this.surface = egret.sys.mainCanvas(width, height);
@@ -150,6 +154,20 @@ namespace egret.web {
                     throw new Error('Failed to create WebGPU device');
                 }
 
+                // 设备代数递增并清理上一代device绑定的缓存
+                this.deviceEpoch++;
+                this.textureViewCache.clear();
+                this._textureBindGroupLinear.clear();
+                this._textureBindGroupNearest.clear();
+                this._primitiveBindGroup = null;
+                this.pipelineCache = {};
+                this.shaderModuleCache = {};
+                this.samplerCache = {};
+                this.bindGroupLayoutCache = {};
+                this.pipelineLayoutCache = {};
+                this.texturesToDestroy.length = 0;
+                this.tempBuffersToDestroy.length = 0;
+
                 // 设备丢失处理
                 this.device.lost.then((info) => {
                     console.error('WebGPU device lost:', info.message, 'reason:', info.reason);
@@ -188,6 +206,7 @@ namespace egret.web {
                 // 创建默认空纹理
                 this.createDefaultEmptyTexture();
 
+                this.contextLost = false;
                 this._initialized = true;
                 
             } catch (e) {
@@ -222,9 +241,9 @@ namespace egret.web {
                 usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
             });
 
-            // uniform buffer: projectionVector(2 floats) + padding，对齐到256字节
+            // 投影uniform buffer（256字节动态偏移 * 64槽 = 16KB，支持单次submit跨多RenderTarget切换投影）
             this.uniformBuffer = this.device.createBuffer({
-                size: 256,
+                size: WebGPURenderContext.PROJECTION_UNIFORM_STRIDE * WebGPURenderContext.PROJECTION_UNIFORM_MAX_SLOTS,
                 usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
             });
 
@@ -284,18 +303,18 @@ namespace egret.web {
         // ===================== BindGroup布局 =====================
 
         private createBindGroupLayouts(): void {
-            // group(0) texture管线布局：uniform + sampler + texture
+            // group(0) texture管线布局：动态偏移uniform + sampler + texture
             this.bindGroupLayoutCache['texture'] = this.device.createBindGroupLayout({
                 entries: [
-                    { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' as const } },
+                    { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' as const, hasDynamicOffset: true } },
                     { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' as const } },
                     { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' as const } },
                 ]
             });
-            // group(0) primitive管线布局：仅uniform
+            // group(0) primitive管线布局：动态偏移uniform
             this.bindGroupLayoutCache['primitive'] = this.device.createBindGroupLayout({
                 entries: [
-                    { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' as const } },
+                    { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' as const, hasDynamicOffset: true } },
                 ]
             });
             // group(1) filter uniform布局：单一uniform buffer（用于colorTransform/blur/glow）
@@ -304,10 +323,10 @@ namespace egret.web {
                     { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' as const } },
                 ]
             });
-            // group(0) ETC alpha mask纹理布局：uniform + sampler + texture + alphaMaskSampler + alphaMaskTexture
+            // group(0) ETC alpha mask纹理布局：动态偏移uniform + sampler + texture + alphaMaskSampler + alphaMaskTexture
             this.bindGroupLayoutCache['texture_etc_alpha'] = this.device.createBindGroupLayout({
                 entries: [
-                    { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' as const } },
+                    { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' as const, hasDynamicOffset: true } },
                     { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' as const } },
                     { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' as const } },
                     { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' as const } },
@@ -644,7 +663,7 @@ namespace egret.web {
         /**
          * 根据filter类型获取对应的pipeline
          */
-         public getFilterPipeline(filter: Filter, useStencil: boolean = false): GPURenderPipeline {
+         public getFilterPipeline(filter: Filter, useStencil: boolean = false, blendMode: string = "source-over"): GPURenderPipeline {
              let shaderName: string;
              if (filter.type === "colorTransform") {
                  shaderName = 'colorTransform_frag';
@@ -654,18 +673,42 @@ namespace egret.web {
                  shaderName = 'glow_frag';
              } else {
                  // custom or unknown: fall back to texture pipeline
-                 return this.getTexturePipeline("source-over", useStencil);
+                 return this.getTexturePipeline(blendMode, useStencil);
              }
-             let key = 'filter_' + shaderName + (useStencil ? '_stencil' : '');
+             const validBlend = WebGPURenderContext.blendModesForGPU[blendMode] ? blendMode : "source-over";
+             const key = validBlend === "source-over"
+                 ? ('filter_' + shaderName + (useStencil ? '_stencil' : ''))
+                 : ('filter_' + shaderName + '_' + validBlend + (useStencil ? '_stencil' : ''));
              let pipeline = this.pipelineCache[key];
-             // 如果找不到Pipeline，尝试不带stencil的版本作为备选
-             if (!pipeline && useStencil) {
-                 key = 'filter_' + shaderName;
-                 pipeline = this.pipelineCache[key];
+             if (!pipeline && this.device && this.shaderModuleCache[shaderName]) {
+                 const desc: GPURenderPipelineDescriptor = {
+                     layout: this.pipelineLayoutCache['filter'],
+                     vertex: {
+                         module: this.shaderModuleCache['default_vert'],
+                         entryPoint: 'main',
+                         buffers: [this.vertexBufferLayout],
+                     },
+                     fragment: {
+                         module: this.shaderModuleCache[shaderName],
+                         entryPoint: 'main',
+                         targets: [{ format: this.preferredFormat, blend: WebGPURenderContext.blendModesForGPU[validBlend] }],
+                     },
+                     primitive: { topology: 'triangle-list', cullMode: 'none' },
+                 };
+                 if (useStencil) {
+                     desc.depthStencil = {
+                         format: 'depth24plus-stencil8',
+                         depthWriteEnabled: false,
+                         depthCompare: 'always',
+                         stencilFront: { compare: 'equal', failOp: 'keep', depthFailOp: 'keep', passOp: 'keep' },
+                         stencilBack: { compare: 'equal', failOp: 'keep', depthFailOp: 'keep', passOp: 'keep' },
+                     };
+                 }
+                 pipeline = this.device.createRenderPipeline(desc);
+                 this.pipelineCache[key] = pipeline;
              }
-             // 如果仍然找不到，使用纹理管线作为最后备选
              if (!pipeline) {
-                 pipeline = this.getTexturePipeline("source-over", useStencil);
+                 pipeline = this.getTexturePipeline(validBlend, useStencil);
              }
              return pipeline;
          }
@@ -776,6 +819,7 @@ namespace egret.web {
                 format: this.preferredFormat,
                 usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
             });
+            this._defaultEmptyTexture["_deviceEpoch"] = this.deviceEpoch;
             this._defaultEmptyTextureView = this._defaultEmptyTexture.createView();
 
             const canvas = egret.sys.createCanvas(size, size);
@@ -797,14 +841,14 @@ namespace egret.web {
         // ===================== BindGroup 缓存 =====================
 
         /**
-         * 获取或创建primitive bind group（仅包含uniform buffer，每帧不变）
+         * 获取或创建primitive bind group（基于动态偏移uniform，单device生命周期内永久复用）
          */
         private getPrimitiveBindGroup(): GPUBindGroup {
             if (!this._primitiveBindGroup) {
                 this._primitiveBindGroup = this.device.createBindGroup({
                     layout: this.bindGroupLayoutCache['primitive'],
                     entries: [
-                        { binding: 0, resource: { buffer: this.uniformBuffer } },
+                        { binding: 0, resource: { buffer: this.uniformBuffer, offset: 0, size: 16 } },
                     ]
                 });
             }
@@ -812,41 +856,25 @@ namespace egret.web {
         }
 
         /**
-         * 投影参数变化时使primitive bind group失效
-         */
-        private invalidatePrimitiveBindGroup(): void {
-            this._primitiveBindGroup = null;
-        }
-
-        /**
-         * 获取纹理bind group（按纹理+采样器组合缓存）
+         * 获取或创建纹理bind group（按纹理+采样模式跨帧缓存，纹理销毁时通过deleteGPUTexture清理）
          */
         private getTextureBindGroup(texture: GPUTexture, smoothing: boolean): GPUBindGroup {
-            // 每帧开始时清空缓存（因为投影uniform可能变化）
-            if (this._bindGroupCacheFrameId !== this._currentFrameId) {
-                this._textureBindGroupCache.clear();
-                this._bindGroupCacheFrameId = this._currentFrameId;
+            const useLinear = smoothing !== false;
+            const cache = useLinear ? this._textureBindGroupLinear : this._textureBindGroupNearest;
+            let bindGroup = cache.get(texture);
+            if (!bindGroup) {
+                const sampler = useLinear ? this.samplerCache['linear'] : this.samplerCache['nearest'];
+                const textureView = this.getTextureView(texture);
+                bindGroup = this.device.createBindGroup({
+                    layout: this.bindGroupLayoutCache['texture'],
+                    entries: [
+                        { binding: 0, resource: { buffer: this.uniformBuffer, offset: 0, size: 16 } },
+                        { binding: 1, resource: sampler },
+                        { binding: 2, resource: textureView },
+                    ]
+                });
+                cache.set(texture, bindGroup);
             }
-
-            // 用纹理的label/id + smoothing 作为缓存key
-            // GPUTexture没有稳定id，用对象引用做Map key更高效
-            let sampler = smoothing !== false ?
-                this.samplerCache['linear'] : this.samplerCache['nearest'];
-            let textureView = this.getTextureView(texture);
-            // 简单hash: 使用纹理的引用+smoothing
-            let key = (smoothing !== false ? 'L' : 'N') + '_' + textureView.label;
-            // 由于label可能为空，改用纹理+采样器方式
-            // 考虑到性能，对于高频调用的场景直接创建即可，
-            // 但对于连续相同纹理的批次合并，DrawCmdManager已经处理了
-
-            let bindGroup = this.device.createBindGroup({
-                layout: this.bindGroupLayoutCache['texture'],
-                entries: [
-                    { binding: 0, resource: { buffer: this.uniformBuffer } },
-                    { binding: 1, resource: sampler },
-                    { binding: 2, resource: textureView },
-                ]
-            });
             return bindGroup;
         }
 
@@ -913,7 +941,8 @@ namespace egret.web {
                 this._defaultEmptyTextureView = null;
             }
             this.textureViewCache.clear();
-            this._textureBindGroupCache.clear();
+            this._textureBindGroupLinear.clear();
+            this._textureBindGroupNearest.clear();
             this._primitiveBindGroup = null;
             this._initialized = false;
             if (this.device) {
@@ -941,7 +970,7 @@ namespace egret.web {
             if (image["texture"] || (image.source && image.source["texture"])) {
                 // RenderTarget 纹理（RenderTexture / cacheAsBitmap）
                 gpuTexture = image["texture"] || image.source["texture"];
-            } else if (image["gpuTexture"]) {
+            } else if (image["gpuTexture"] && image["gpuTexture"]["_deviceEpoch"] === this.deviceEpoch) {
                 gpuTexture = image["gpuTexture"];
             } else if (!image.source) {
                 return;
@@ -974,7 +1003,7 @@ namespace egret.web {
             if (image["texture"] || (image.source && image.source["texture"])) {
                 // RenderTarget 纹理（RenderTexture / cacheAsBitmap）
                 gpuTexture = image["texture"] || image.source["texture"];
-            } else if (image["gpuTexture"]) {
+            } else if (image["gpuTexture"] && image["gpuTexture"]["_deviceEpoch"] === this.deviceEpoch) {
                 gpuTexture = image["gpuTexture"];
             } else if (!image.source) {
                 return;
@@ -1149,8 +1178,9 @@ namespace egret.web {
                      GPUTextureUsage.RENDER_ATTACHMENT,
              });
  
-             // 标记纹理为预乘alpha，与WebGL行为保持一致
+             // 标记纹理为预乘alpha，与WebGL行为保持一致，并记录所属device代数
              texture[UNPACK_PREMULTIPLY_ALPHA_WEBGL] = true;
+             texture["_deviceEpoch"] = this.deviceEpoch;
  
              // HTMLImageElement 需要确保已加载，其余外部图像源（HTMLCanvasElement / ImageBitmap / OffscreenCanvas 等）直接上传
              if (source instanceof HTMLImageElement) {
@@ -1226,6 +1256,9 @@ namespace egret.web {
         public getGPUTexture(bitmapData: BitmapData): GPUTexture {
             if (!bitmapData) return null;
 
+            if (bitmapData["gpuTexture"] && bitmapData["gpuTexture"]["_deviceEpoch"] !== this.deviceEpoch) {
+                bitmapData["gpuTexture"] = null;
+            }
             if (!bitmapData["gpuTexture"]) {
                 if (bitmapData.format == "image" && !bitmapData.hasCompressed2d()) {
                     bitmapData["gpuTexture"] = this.createTexture(bitmapData);
@@ -1269,6 +1302,8 @@ namespace egret.web {
          public deleteGPUTexture(texture: GPUTexture): void {
              if (!texture) return;
              this.textureViewCache.delete(texture);
+             this._textureBindGroupLinear.delete(texture);
+             this._textureBindGroupNearest.delete(texture);
              
              // 不立即销毁，改为延迟销毁
              // 在下一帧的初始化时批量销毁所有待销毁的纹理
@@ -1336,29 +1371,26 @@ namespace egret.web {
 
         /**
          * 开始一个新的render pass
-         * 根据是否需要stencil来决定是否附加depthStencil attachment
+         * 仅在attachDepthStencil为true时按需创建并附加depth24plus-stencil8，避免无遮罩渲染目标的显存与带宽开销
          */
          private beginRenderPass(commandEncoder: GPUCommandEncoder, colorView: GPUTextureView,
-             loadOp: GPULoadOp, clearStencil: boolean = false): GPURenderPassEncoder {
+             loadOp: GPULoadOp, attachDepthStencil: boolean = false, clearStencil: boolean = false): GPURenderPassEncoder {
              let depthStencilAttachment: GPURenderPassDepthStencilAttachment = undefined;
-             let renderTarget = this.getCurrentRenderTarget();
-
-             // 为了保持Pipeline和RenderPass的附件状态一致，始终尝试附加depthStencil
-             // 即使当前没有stencil mask，也预先创建depth-stencil纹理以保持一致的attachment state
-             if (renderTarget) {
-                 // 始终启用stencil以保证Pipeline兼容性
-                 // enabledStencil会确保depthStencil的尺寸与renderTarget一致
-                 renderTarget.enabledStencil();
-                 let dsView = renderTarget.getDepthStencilTextureView();
-                 if (dsView) {
-                     depthStencilAttachment = {
-                         view: dsView,
-                         depthLoadOp: 'load',
-                         depthStoreOp: 'store',
-                         stencilLoadOp: clearStencil ? 'clear' : 'load',
-                         stencilStoreOp: 'store',
-                         stencilClearValue: 0,
-                     };
+             if (attachDepthStencil) {
+                 let renderTarget = this.getCurrentRenderTarget();
+                 if (renderTarget) {
+                     renderTarget.enabledStencil();
+                     let dsView = renderTarget.getDepthStencilTextureView();
+                     if (dsView) {
+                         depthStencilAttachment = {
+                             view: dsView,
+                             depthLoadOp: 'load',
+                             depthStoreOp: 'store',
+                             stencilLoadOp: clearStencil ? 'clear' : 'load',
+                             stencilStoreOp: 'store',
+                             stencilClearValue: 0,
+                         };
+                     }
                  }
              }
 
@@ -1413,8 +1445,6 @@ namespace egret.web {
                 }
             }
 
-            this._currentFrameId++;
-
             const vertices = this.vao.getVertices();
             if (vertices.byteLength > 0) {
                 // WebGPU 规定 writeBuffer 长度必须是 4 的倍数
@@ -1442,19 +1472,44 @@ namespace egret.web {
              let length = this.drawCmdManager.drawDataLen;
              let offset = 0;
 
-             // 使用单一commandEncoder减少submit次数
+             // 使用单一commandEncoder记录全部RenderPass，帧末一次性queue.submit()
              let commandEncoder: GPUCommandEncoder = this.device.createCommandEncoder();
              let renderPassEncoder: GPURenderPassEncoder = null;
              let currentTargetView: GPUTextureView = null;
              // 缓存本帧的canvas纹理视图，避免重复创建
              let canvasTextureView: GPUTextureView = null;
-             // 缓存每个render target的primitive bind group
-             let currentPrimitiveBindGroup: GPUBindGroup = null;
-             // 缓存投影写入状态，避免重复writeBuffer
-             let lastProjectionX: number = NaN;
-             let lastProjectionY: number = NaN;
-             // 跟踪当前RenderPass是否有depthStencil attachment，以选择兼容的Pipeline
+             // 跨帧复用的primitive bind group
+             let primitiveBindGroup: GPUBindGroup = this.getPrimitiveBindGroup();
+             // 本次flush内按(projectionX, projectionY)去重分配256字节动态偏移槽位
+             let projectionOffsets: { [key: string]: number } = {};
+             let projectionSlotCount: number = 0;
+             let currentProjectionOffset: number = 0;
+             // 跟踪当前RenderPass是否附加了depthStencil，以选择匹配的Pipeline
              let currentRenderPassHasDepthStencil: boolean = false;
+
+             const allocateProjectionOffset = (projX: number, projY: number): number => {
+                 let key = projX + "_" + projY;
+                 let slotOffset = projectionOffsets[key];
+                 if (slotOffset === undefined) {
+                     if (projectionSlotCount >= WebGPURenderContext.PROJECTION_UNIFORM_MAX_SLOTS) {
+                         if (renderPassEncoder) {
+                             renderPassEncoder.end();
+                             renderPassEncoder = null;
+                         }
+                         this.device.queue.submit([commandEncoder.finish()]);
+                         commandEncoder = this.device.createCommandEncoder();
+                         projectionOffsets = {};
+                         projectionSlotCount = 0;
+                     }
+                     slotOffset = projectionSlotCount * WebGPURenderContext.PROJECTION_UNIFORM_STRIDE;
+                     projectionOffsets[key] = slotOffset;
+                     projectionSlotCount++;
+                     this._projectionScratch[0] = projX;
+                     this._projectionScratch[1] = projY;
+                     this.device.queue.writeBuffer(this.uniformBuffer, slotOffset, this._projectionScratch);
+                 }
+                 return slotOffset;
+             };
 
             
             for (let i = 0; i < length; i++) {
@@ -1463,10 +1518,9 @@ namespace egret.web {
 
                 switch (data.type) {
                     case GPU_DRAWABLE_TYPE.ACT_BUFFER: {
-                         // 关键修复：在使用 RenderTarget 之前，确保其所有纹理的尺寸都是最新的
-                         // 特别是 depthStencil 纹理，它可能因为 resize 操作而尺寸不匹配
                          let bufferWidth: number;
                          let bufferHeight: number;
+                         let needStencil: boolean = data.buffer.stencilHandleCount > 0;
 
                          if (data.buffer.root) {
                              let canvasTexture = this.canvasContext.getCurrentTexture();
@@ -1482,21 +1536,21 @@ namespace egret.web {
                                      data.buffer.rootRenderTarget.resize(bufferWidth, bufferHeight);
                                  }
                              }
-                             // root 也必须确保 DepthStencil 尺寸与当前 Canvas 尺寸一致
-                             data.buffer.rootRenderTarget.ensureDepthStencilSize();
+                             if (needStencil) {
+                                 data.buffer.rootRenderTarget.ensureDepthStencilSize();
+                             }
                          } else {
-                             data.buffer.rootRenderTarget.ensureDepthStencilSize();
+                             if (needStencil) {
+                                 data.buffer.rootRenderTarget.ensureDepthStencilSize();
+                             }
                              bufferWidth = data.buffer.rootRenderTarget.width;
                              bufferHeight = data.buffer.rootRenderTarget.height;
                          }
 
-                         // 结束前一个render pass（不submit，保持在同一commandEncoder）
+                         // 结束前一个render pass（不submit，所有RenderPass复用同一commandEncoder）
                          if (renderPassEncoder) {
                              renderPassEncoder.end();
-                             // 不在此处submit，让所有命令在同一encoder中批量执行
-                             // 但需要新的encoder因为WebGPU规定一个encoder只能finish一次
-                             this.device.queue.submit([commandEncoder.finish()]);
-                             commandEncoder = this.device.createCommandEncoder();
+                             renderPassEncoder = null;
                          }
                          this.activatedBuffer = data.buffer;
 
@@ -1513,21 +1567,12 @@ namespace egret.web {
                          }
                          currentTargetView = targetView;
 
-                        this.onResize(bufferWidth, bufferHeight);
-                        // 仅在投影参数变化时写入uniform buffer
-                        if (lastProjectionX !== this.projectionX || lastProjectionY !== this.projectionY) {
-                            lastProjectionX = this.projectionX;
-                            lastProjectionY = this.projectionY;
-                            this.device.queue.writeBuffer(this.uniformBuffer, 0,
-                                new Float32Array([this.projectionX, this.projectionY]));
-                            // 投影变化时需要重建primitive bind group
-                            currentPrimitiveBindGroup = null;
-                            this.invalidatePrimitiveBindGroup();
-                        }
+                         this.onResize(bufferWidth, bufferHeight);
+                         currentProjectionOffset = allocateProjectionOffset(this.projectionX, this.projectionY);
+                         this._dynamicOffsetScratch[0] = currentProjectionOffset;
 
-                         renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'load');
-                          // beginRenderPass现在总是附加depthStencil以保证Pipeline兼容性
-                          currentRenderPassHasDepthStencil = true;
+                         renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'load', needStencil, false);
+                         currentRenderPassHasDepthStencil = needStencil;
 
                          data.buffer.restoreStencil();
                          data.buffer.restoreScissor();
@@ -1535,40 +1580,28 @@ namespace egret.web {
                     }
                     case GPU_DRAWABLE_TYPE.TEXTURE: {
                         let indexCount = data.count * 3;
-                        if (!renderPassEncoder || !data.texture) {
+                        if (!renderPassEncoder || !data.texture ||
+                            (data.texture["_deviceEpoch"] !== undefined && data.texture["_deviceEpoch"] !== this.deviceEpoch)) {
                             offset += indexCount;
                             break;
                         }
 
                         let filter = data.filter;
-                        // 所有RenderPass现在都有depthStencil attachment，所以总是使用stencil变体的Pipeline
-                        let stencil = true;
+                        let stencil = currentRenderPassHasDepthStencil;
+                        let textureBindGroup = this.getTextureBindGroup(data.texture, data.texture["smoothing"] !== false);
+                        this._dynamicOffsetScratch[0] = currentProjectionOffset;
 
                         if (filter && (filter.type === "colorTransform" || filter.type === "blurX" ||
                             filter.type === "blurY" || filter.type === "glow")) {
-                            // 使用filter-specific pipeline
-                            let pipeline = this.getFilterPipeline(filter, stencil);
+                            // 使用filter-specific pipeline（支持当前blendMode）
+                            let pipeline = this.getFilterPipeline(filter, stencil, this.currentBlendMode);
                             if (!pipeline) {
                                 console.warn('getFilterPipeline returned null for filter type:', filter.type, 'stencil:', stencil);
                                 offset += indexCount;
                                 break;
                             }
                             renderPassEncoder.setPipeline(pipeline);
-
-                            // group(0): texture bind group
-                            let textureView = this.getTextureView(data.texture);
-                            let sampler = data.texture["smoothing"] === false ?
-                                this.samplerCache['nearest'] : this.samplerCache['linear'];
-
-                            let textureBindGroup = this.device.createBindGroup({
-                                layout: this.bindGroupLayoutCache['texture'],
-                                entries: [
-                                    { binding: 0, resource: { buffer: this.uniformBuffer } },
-                                    { binding: 1, resource: sampler },
-                                    { binding: 2, resource: textureView },
-                                ]
-                            });
-                            renderPassEncoder.setBindGroup(0, textureBindGroup);
+                            renderPassEncoder.setBindGroup(0, textureBindGroup, this._dynamicOffsetScratch);
 
                             // group(1): filter uniform bind group
                             let filterBindGroup = this.createFilterBindGroup(filter, data.textureWidth || 1, data.textureHeight || 1);
@@ -1583,20 +1616,7 @@ namespace egret.web {
                             // 标准纹理管线
                             let pipeline = this.getTexturePipeline(this.currentBlendMode, stencil);
                             renderPassEncoder.setPipeline(pipeline);
-
-                            let textureView = this.getTextureView(data.texture);
-                            let sampler = data.texture["smoothing"] === false ?
-                                this.samplerCache['nearest'] : this.samplerCache['linear'];
-
-                            let bindGroup = this.device.createBindGroup({
-                                layout: this.bindGroupLayoutCache['texture'],
-                                entries: [
-                                    { binding: 0, resource: { buffer: this.uniformBuffer } },
-                                    { binding: 1, resource: sampler },
-                                    { binding: 2, resource: textureView },
-                                ]
-                            });
-                            renderPassEncoder.setBindGroup(0, bindGroup);
+                            renderPassEncoder.setBindGroup(0, textureBindGroup, this._dynamicOffsetScratch);
 
                             if (stencil) {
                                 renderPassEncoder.setStencilReference(this.activatedBuffer.stencilHandleCount);
@@ -1618,16 +1638,12 @@ namespace egret.web {
                             break;
                         }
 
-                        // 所有RenderPass现在都有depthStencil attachment，所以总是使用stencil变体的Pipeline
-                        let stencil = true;
+                        let stencil = currentRenderPassHasDepthStencil;
                         let pipeline = this.getPrimitivePipeline(this.currentBlendMode, stencil);
                         renderPassEncoder.setPipeline(pipeline);
 
-                        // 使用缓存的primitive bind group
-                        if (!currentPrimitiveBindGroup) {
-                            currentPrimitiveBindGroup = this.getPrimitiveBindGroup();
-                        }
-                        renderPassEncoder.setBindGroup(0, currentPrimitiveBindGroup);
+                        this._dynamicOffsetScratch[0] = currentProjectionOffset;
+                        renderPassEncoder.setBindGroup(0, primitiveBindGroup, this._dynamicOffsetScratch);
 
                         if (stencil) {
                             renderPassEncoder.setStencilReference(this.activatedBuffer.stencilHandleCount);
@@ -1650,18 +1666,14 @@ namespace egret.web {
                         let buffer = this.activatedBuffer;
                         let renderTarget = buffer.rootRenderTarget;
 
-                        // 惰性创建depth-stencil纹理
-                        renderTarget.enabledStencil();
-
-                        if (buffer.stencilHandleCount == 0) {
-                             // 首次push mask：需要重启render pass以附加depth-stencil
-                             renderPassEncoder.end();
-                             this.device.queue.submit([commandEncoder.finish()]);
-                             commandEncoder = this.device.createCommandEncoder();
-                             renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'load', true);
-                             // beginRenderPass总是附加depthStencil
-                             currentRenderPassHasDepthStencil = true;
-                         }
+                        if (!currentRenderPassHasDepthStencil || buffer.stencilHandleCount == 0) {
+                            // 首次push mask或当前pass未附加stencil：按需启用depth-stencil并在同一commandEncoder上切换pass
+                            renderTarget.enabledStencil();
+                            renderTarget.ensureDepthStencilSize();
+                            renderPassEncoder.end();
+                            renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'load', true, buffer.stencilHandleCount == 0);
+                            currentRenderPassHasDepthStencil = true;
+                        }
 
                         let level = buffer.stencilHandleCount;
                         buffer.stencilHandleCount++;
@@ -1671,10 +1683,8 @@ namespace egret.web {
                         renderPassEncoder.setPipeline(pushPipeline);
                         renderPassEncoder.setStencilReference(level);
 
-                        if (!currentPrimitiveBindGroup) {
-                            currentPrimitiveBindGroup = this.getPrimitiveBindGroup();
-                        }
-                        renderPassEncoder.setBindGroup(0, currentPrimitiveBindGroup);
+                        this._dynamicOffsetScratch[0] = currentProjectionOffset;
+                        renderPassEncoder.setBindGroup(0, primitiveBindGroup, this._dynamicOffsetScratch);
 
                         let indexCount = data.count * 3;
                         renderPassEncoder.drawIndexed(indexCount, 1, offset);
@@ -1690,19 +1700,15 @@ namespace egret.web {
                         let buffer = this.activatedBuffer;
                         buffer.stencilHandleCount--;
 
-                         if (buffer.stencilHandleCount == 0) {
-                              // 所有mask已弹出：重启render pass，清除stencil缓冲
-                              let indexCount = data.count * 3;
-                              offset += indexCount;
+                        if (buffer.stencilHandleCount == 0) {
+                            // 所有mask已弹出：切回无depth-stencil的轻量render pass（同一commandEncoder，无需submit）
+                            let indexCount = data.count * 3;
+                            offset += indexCount;
 
-                              renderPassEncoder.end();
-                              this.device.queue.submit([commandEncoder.finish()]);
-                              commandEncoder = this.device.createCommandEncoder();
-                              // 清除stencil缓冲，确保后续的stencil测试使用正确的初始状态
-                              renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'load', true);
-                              // beginRenderPass总是附加depthStencil
-                              currentRenderPassHasDepthStencil = true;
-                          } else {
+                            renderPassEncoder.end();
+                            renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'load', false, false);
+                            currentRenderPassHasDepthStencil = false;
+                        } else {
                             let level = buffer.stencilHandleCount;
 
                             // 画mask几何：stencil DECR，不写颜色
@@ -1710,14 +1716,11 @@ namespace egret.web {
                             renderPassEncoder.setPipeline(popPipeline);
                             renderPassEncoder.setStencilReference(level + 1);
 
-                            if (!currentPrimitiveBindGroup) {
-                                currentPrimitiveBindGroup = this.getPrimitiveBindGroup();
-                            }
-                            renderPassEncoder.setBindGroup(0, currentPrimitiveBindGroup);
+                            this._dynamicOffsetScratch[0] = currentProjectionOffset;
+                            renderPassEncoder.setBindGroup(0, primitiveBindGroup, this._dynamicOffsetScratch);
 
-                        let indexCount = data.count * 3;
-                        
-                        renderPassEncoder.drawIndexed(indexCount, 1, offset);
+                            let indexCount = data.count * 3;
+                            renderPassEncoder.drawIndexed(indexCount, 1, offset);
                             offset += indexCount;
                         }
                         break;
@@ -1729,32 +1732,41 @@ namespace egret.web {
                     case GPU_DRAWABLE_TYPE.RESIZE_TARGET: {
                         data.buffer.rootRenderTarget.resize(data.width, data.height);
                         this.onResize(data.width, data.height);
+                        currentProjectionOffset = allocateProjectionOffset(this.projectionX, this.projectionY);
+                        this._dynamicOffsetScratch[0] = currentProjectionOffset;
                         
                         // 防止修改当前正在执行的 RenderTarget 导致后续指令产生 CommandBuffer Invalid 错误
                         if (this.activatedBuffer === data.buffer && renderPassEncoder) {
                             renderPassEncoder.end();
-                            data.buffer.rootRenderTarget.ensureDepthStencilSize();
+                            let needStencil = data.buffer.stencilHandleCount > 0;
+                            if (needStencil) {
+                                data.buffer.rootRenderTarget.ensureDepthStencilSize();
+                            }
                             if (data.buffer.root) {
-                                currentTargetView = this.canvasContext.getCurrentTexture().createView();
+                                canvasTextureView = this.canvasContext.getCurrentTexture().createView();
+                                currentTargetView = canvasTextureView;
                             } else {
                                 currentTargetView = data.buffer.rootRenderTarget.getTextureView();
                             }
-                            renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'load');
-                            currentRenderPassHasDepthStencil = true;
+                            renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'load', needStencil, false);
+                            currentRenderPassHasDepthStencil = needStencil;
                         }
                         break;
                     }
-                     case GPU_DRAWABLE_TYPE.CLEAR_COLOR: {
-                         if (this.activatedBuffer && currentTargetView) {
-                             if (renderPassEncoder) {
-                                 renderPassEncoder.end();
-                             }
-                             renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'clear', true);
-                             // beginRenderPass总是附加depthStencil
-                             currentRenderPassHasDepthStencil = true;
-                         }
-                         break;
-                     }
+                    case GPU_DRAWABLE_TYPE.CLEAR_COLOR: {
+                        if (this.activatedBuffer && currentTargetView) {
+                            if (renderPassEncoder) {
+                                renderPassEncoder.end();
+                            }
+                            let needStencil = this.activatedBuffer.stencilHandleCount > 0;
+                            if (needStencil) {
+                                this.activatedBuffer.rootRenderTarget.ensureDepthStencilSize();
+                            }
+                            renderPassEncoder = this.beginRenderPass(commandEncoder, currentTargetView, 'clear', needStencil, needStencil);
+                            currentRenderPassHasDepthStencil = needStencil;
+                        }
+                        break;
+                    }
                     case GPU_DRAWABLE_TYPE.ENABLE_SCISSOR: {
                         if (renderPassEncoder && this.activatedBuffer) {
                             let renderTargetWidth = this.activatedBuffer.rootRenderTarget.width;

@@ -252,7 +252,10 @@ namespace egret {
             }
             if (Capabilities.renderMode == "webgpu" && this["gpuTexture"]) {
                 let gpuTex = this["gpuTexture"] as any;
-                if (gpuTex && gpuTex.destroy) {
+                let webNs = egret["web"];
+                if (webNs && webNs.WebGPURenderContext) {
+                    webNs.WebGPURenderContext.getInstance().deleteGPUTexture(gpuTex);
+                } else if (gpuTex && gpuTex.destroy) {
                     gpuTex.destroy();
                 }
                 this["gpuTexture"] = null;
