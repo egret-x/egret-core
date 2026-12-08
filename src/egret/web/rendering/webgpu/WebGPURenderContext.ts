@@ -1165,12 +1165,21 @@ namespace egret.web {
             if (image["texture"] || (image.source && image.source["texture"])) {
                 // RenderTarget 纹理（RenderTexture / cacheAsBitmap）
                 gpuTexture = image["texture"] || image.source["texture"];
-            } else if (image["gpuTexture"] && image["gpuTexture"]["_deviceEpoch"] === this.deviceEpoch) {
-                gpuTexture = image["gpuTexture"];
-            } else if (!image.source && !image.hasCompressed2d()) {
-                return;
             } else {
-                gpuTexture = this.getGPUTexture(image);
+                const atlasEntry = DynamicAtlasManager.getOrInsertWebGPU(this, image, imageSourceWidth, imageSourceHeight);
+                if (atlasEntry) {
+                    gpuTexture = atlasEntry.texture;
+                    sourceX += atlasEntry.x;
+                    sourceY += atlasEntry.y;
+                    imageSourceWidth = atlasEntry.pageWidth;
+                    imageSourceHeight = atlasEntry.pageHeight;
+                } else if (image["gpuTexture"] && image["gpuTexture"]["_deviceEpoch"] === this.deviceEpoch) {
+                    gpuTexture = image["gpuTexture"];
+                } else if (!image.source && !image.hasCompressed2d()) {
+                    return;
+                } else {
+                    gpuTexture = this.getGPUTexture(image);
+                }
             }
 
             if (!gpuTexture) {
@@ -1198,12 +1207,21 @@ namespace egret.web {
             if (image["texture"] || (image.source && image.source["texture"])) {
                 // RenderTarget 纹理（RenderTexture / cacheAsBitmap）
                 gpuTexture = image["texture"] || image.source["texture"];
-            } else if (image["gpuTexture"] && image["gpuTexture"]["_deviceEpoch"] === this.deviceEpoch) {
-                gpuTexture = image["gpuTexture"];
-            } else if (!image.source && !image.hasCompressed2d()) {
-                return;
             } else {
-                gpuTexture = this.getGPUTexture(image);
+                const atlasEntry = DynamicAtlasManager.getOrInsertWebGPU(this, image, imageSourceWidth, imageSourceHeight);
+                if (atlasEntry) {
+                    gpuTexture = atlasEntry.texture;
+                    sourceX += atlasEntry.x;
+                    sourceY += atlasEntry.y;
+                    imageSourceWidth = atlasEntry.pageWidth;
+                    imageSourceHeight = atlasEntry.pageHeight;
+                } else if (image["gpuTexture"] && image["gpuTexture"]["_deviceEpoch"] === this.deviceEpoch) {
+                    gpuTexture = image["gpuTexture"];
+                } else if (!image.source && !image.hasCompressed2d()) {
+                    return;
+                } else {
+                    gpuTexture = this.getGPUTexture(image);
+                }
             }
 
             if (!gpuTexture) {
@@ -1433,19 +1451,11 @@ namespace egret.web {
                 return texture;
             }
 
-            if (source instanceof HTMLCanvasElement) {
-                this.device.queue.copyExternalImageToTexture(
-                    { source: source },
-                    { texture: texture, premultipliedAlpha: true },
-                    { width, height }
-                );
-            } else if (source instanceof HTMLImageElement) {
-                this.device.queue.copyExternalImageToTexture(
-                    { source: source },
-                    { texture: texture, premultipliedAlpha: true },
-                    { width, height }
-                );
-            }
+            this.device.queue.copyExternalImageToTexture(
+                { source: source as any },
+                { texture: texture, premultipliedAlpha: true },
+                { width, height }
+            );
             return texture;
         }
 
@@ -1548,7 +1558,11 @@ namespace egret.web {
                 }
                 if (bitmapData.$deleteSource && bitmapData["gpuTexture"]) {
                     if (bitmapData.source) {
-                        bitmapData.source.src = '';
+                        if (typeof bitmapData.source.close === "function") {
+                            bitmapData.source.close();
+                        } else if (bitmapData.source.src) {
+                            bitmapData.source.src = '';
+                        }
                         bitmapData.source = null;
                     }
                     bitmapData.clearCompressedTextureData();

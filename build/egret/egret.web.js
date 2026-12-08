@@ -2560,6 +2560,11 @@ var egret;
                  * @private
                  */
                 _this.request = null;
+                /**
+                 * @private
+                 * 用于防止重入 load() 时旧的异步解码结果覆盖新请求
+                 */
+                _this._loadToken = 0;
                 return _this;
             }
             Object.defineProperty(WebImageLoader.prototype, "crossOrigin", {
@@ -2579,6 +2584,8 @@ var egret;
              * @param url 要加载的图像文件的地址。
              */
             WebImageLoader.prototype.load = function (url) {
+                this._loadToken++;
+                this.currentImage = null;
                 if (web.Html5Capatibility._canUseBlob
                     && url.indexOf("wxLocalResource:") != 0 //微信专用不能使用 blob
                     && url.indexOf("data:") != 0
@@ -2605,8 +2612,28 @@ var egret;
              * @private
              */
             WebImageLoader.prototype.onBlobLoaded = function (event) {
+                var _this = this;
                 var blob = this.request.response;
                 this.request = undefined;
+                if (WebImageLoader.useImageBitmap && typeof window !== "undefined" && typeof window.createImageBitmap === "function") {
+                    var token_1 = this._loadToken;
+                    window.createImageBitmap(blob).then(function (imageBitmap) {
+                        if (token_1 !== _this._loadToken) {
+                            if (imageBitmap && typeof imageBitmap.close === "function") {
+                                imageBitmap.close();
+                            }
+                            return;
+                        }
+                        _this.data = new egret.BitmapData(imageBitmap);
+                        _this.dispatchEventWith(egret.Event.COMPLETE);
+                    }).catch(function () {
+                        if (token_1 !== _this._loadToken) {
+                            return;
+                        }
+                        _this.loadImage(winURL.createObjectURL(blob));
+                    });
+                    return;
+                }
                 this.loadImage(winURL.createObjectURL(blob));
             };
             /**
@@ -2702,6 +2729,11 @@ var egret;
              * 指定是否启用跨域资源共享,如果ImageLoader实例有设置过crossOrigin属性将使用设置的属性
              */
             WebImageLoader.crossOrigin = null;
+            /**
+             * @private
+             * 是否优先使用 createImageBitmap 异步离线解码图片（避免主线程解码卡顿）
+             */
+            WebImageLoader.useImageBitmap = true;
             return WebImageLoader;
         }(egret.EventDispatcher));
         web.WebImageLoader = WebImageLoader;
@@ -6406,6 +6438,330 @@ var egret;
 (function (egret) {
     var web;
     (function (web) {
+        /**
+         * @private
+         * 运行时动态合图管理器（同时支持 WebGL/WebGL2 与 WebGPU）
+         * 将符合条件的零散小图直接子区域上传到共享大纹理中，配合多纹理合批进一步降低 DrawCall。
+         */
+        var DynamicAtlasManager = /** @class */ (function () {
+            function DynamicAtlasManager() {
+            }
+            /**
+             * 判断一个 BitmapData 是否适合合入动态图集
+             * 仅合入静态加载完成的图片（HTMLImageElement / ImageBitmap），跳过 Canvas/RenderTarget/压缩纹理/大图
+             */
+            DynamicAtlasManager.isEligible = function (image, imageSourceWidth, imageSourceHeight) {
+                if (!this.enabled || !image)
+                    return false;
+                if (image["$noDynamicAtlas"])
+                    return false;
+                if (image.format !== "image" || image.hasCompressed2d())
+                    return false;
+                if (image["texture"] || (image.source && image.source["texture"]))
+                    return false;
+                if (image.webGLTexture || image["gpuTexture"])
+                    return false;
+                var w = image.width;
+                var h = image.height;
+                if (w <= 0 || h <= 0 || w > this.maxFrameSize || h > this.maxFrameSize)
+                    return false;
+                if (imageSourceWidth !== w || imageSourceHeight !== h)
+                    return false;
+                var src = image.source;
+                if (!src)
+                    return false;
+                // 跳过可能动态重绘的 HTMLCanvasElement / HTMLVideoElement
+                if (typeof HTMLCanvasElement !== "undefined" && src instanceof HTMLCanvasElement)
+                    return false;
+                if (typeof HTMLVideoElement !== "undefined" && src instanceof HTMLVideoElement)
+                    return false;
+                if (typeof HTMLImageElement !== "undefined" && src instanceof HTMLImageElement) {
+                    if (!src.complete || src.naturalWidth <= 0 || src.naturalHeight <= 0)
+                        return false;
+                }
+                return true;
+            };
+            DynamicAtlasManager.allocateSlot = function (pages, w, h, createPage) {
+                var pad = this.padding;
+                var allocW = w + pad;
+                var allocH = h + pad;
+                for (var i = 0; i < pages.length; i++) {
+                    var page = pages[i];
+                    if (page.cursorX + allocW <= page.width && page.cursorY + allocH <= page.height) {
+                        var x = page.cursorX;
+                        var y = page.cursorY;
+                        page.cursorX += allocW;
+                        if (allocH > page.rowHeight) {
+                            page.rowHeight = allocH;
+                        }
+                        page.spriteCount++;
+                        return { page: page, x: x, y: y };
+                    }
+                    // 尝试换行
+                    var nextY = page.cursorY + page.rowHeight;
+                    if (allocW <= page.width && nextY + allocH <= page.height) {
+                        page.cursorX = allocW;
+                        page.cursorY = nextY;
+                        page.rowHeight = allocH;
+                        page.spriteCount++;
+                        return { page: page, x: 0, y: nextY };
+                    }
+                }
+                if (pages.length >= this.maxAtlasCount) {
+                    return null;
+                }
+                var newPage = createPage();
+                if (!newPage)
+                    return null;
+                pages.push(newPage);
+                if (allocW > newPage.width || allocH > newPage.height) {
+                    return null;
+                }
+                newPage.cursorX = allocW;
+                newPage.cursorY = 0;
+                newPage.rowHeight = allocH;
+                newPage.spriteCount = 1;
+                return { page: newPage, x: 0, y: 0 };
+            };
+            DynamicAtlasManager.releaseSourceIfNeeded = function (image) {
+                if (image.$deleteSource && image.source) {
+                    if (typeof image.source.close === "function") {
+                        image.source.close();
+                    }
+                    else if (image.source.src) {
+                        image.source.src = "";
+                    }
+                    image.source = null;
+                }
+            };
+            /**
+             * WebGL / WebGL2：获取或合入动态图集条目
+             */
+            DynamicAtlasManager.getOrInsertWebGL = function (ctx, image, imageSourceWidth, imageSourceHeight) {
+                if (!this.enabled || !image || !ctx || !ctx.context)
+                    return null;
+                var epoch = ctx.glID;
+                if (this._glEpoch !== epoch) {
+                    this._glPages.length = 0;
+                    this._glEpoch = epoch;
+                }
+                var cached = image["$dynamicAtlasEntry"];
+                if (cached) {
+                    if (cached.backend === "webgl" && cached.epoch === epoch) {
+                        return cached;
+                    }
+                    image["$dynamicAtlasEntry"] = null;
+                }
+                if (!this.isEligible(image, imageSourceWidth, imageSourceHeight)) {
+                    return null;
+                }
+                var gl = ctx.context;
+                var size = Math.min(this.pageSize, ctx.$maxTextureSize || 2048);
+                var slot = this.allocateSlot(this._glPages, image.width, image.height, function () {
+                    var tex = gl.createTexture();
+                    if (!tex)
+                        return null;
+                    tex[egret.glContext] = gl;
+                    tex[egret.UNPACK_PREMULTIPLY_ALPHA_WEBGL] = true;
+                    tex["smoothing"] = true;
+                    gl.bindTexture(gl.TEXTURE_2D, tex);
+                    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
+                    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                    return {
+                        texture: tex,
+                        width: size,
+                        height: size,
+                        cursorX: 0,
+                        cursorY: 0,
+                        rowHeight: 0,
+                        spriteCount: 0
+                    };
+                });
+                if (!slot)
+                    return null;
+                gl.bindTexture(gl.TEXTURE_2D, slot.page.texture);
+                gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
+                gl.texSubImage2D(gl.TEXTURE_2D, 0, slot.x, slot.y, gl.RGBA, gl.UNSIGNED_BYTE, image.source);
+                var entry = {
+                    texture: slot.page.texture,
+                    x: slot.x,
+                    y: slot.y,
+                    width: image.width,
+                    height: image.height,
+                    pageWidth: slot.page.width,
+                    pageHeight: slot.page.height,
+                    epoch: epoch,
+                    backend: "webgl"
+                };
+                image["$dynamicAtlasEntry"] = entry;
+                this.releaseSourceIfNeeded(image);
+                return entry;
+            };
+            /**
+             * WebGPU：获取或合入动态图集条目
+             */
+            DynamicAtlasManager.getOrInsertWebGPU = function (ctx, image, imageSourceWidth, imageSourceHeight) {
+                if (!this.enabled || !image || !ctx || !ctx.device)
+                    return null;
+                var epoch = ctx.deviceEpoch;
+                if (this._gpuEpoch !== epoch) {
+                    this._gpuPages.length = 0;
+                    this._gpuEpoch = epoch;
+                }
+                var cached = image["$dynamicAtlasEntry"];
+                if (cached) {
+                    if (cached.backend === "webgpu" && cached.epoch === epoch) {
+                        return cached;
+                    }
+                    image["$dynamicAtlasEntry"] = null;
+                }
+                if (!this.isEligible(image, imageSourceWidth, imageSourceHeight)) {
+                    return null;
+                }
+                var device = ctx.device;
+                var size = Math.min(this.pageSize, ctx.$maxTextureSize || 2048);
+                var slot = this.allocateSlot(this._gpuPages, image.width, image.height, function () {
+                    var tex = device.createTexture({
+                        size: { width: size, height: size },
+                        format: ctx.preferredFormat,
+                        usage: GPUTextureUsage.TEXTURE_BINDING |
+                            GPUTextureUsage.COPY_DST |
+                            GPUTextureUsage.RENDER_ATTACHMENT,
+                    });
+                    tex[egret.UNPACK_PREMULTIPLY_ALPHA_WEBGL] = true;
+                    tex["_deviceEpoch"] = epoch;
+                    tex["smoothing"] = true;
+                    return {
+                        texture: tex,
+                        width: size,
+                        height: size,
+                        cursorX: 0,
+                        cursorY: 0,
+                        rowHeight: 0,
+                        spriteCount: 0
+                    };
+                });
+                if (!slot)
+                    return null;
+                device.queue.copyExternalImageToTexture({ source: image.source }, { texture: slot.page.texture, origin: { x: slot.x, y: slot.y }, premultipliedAlpha: true }, { width: image.width, height: image.height });
+                var entry = {
+                    texture: slot.page.texture,
+                    x: slot.x,
+                    y: slot.y,
+                    width: image.width,
+                    height: image.height,
+                    pageWidth: slot.page.width,
+                    pageHeight: slot.page.height,
+                    epoch: epoch,
+                    backend: "webgpu"
+                };
+                image["$dynamicAtlasEntry"] = entry;
+                this.releaseSourceIfNeeded(image);
+                return entry;
+            };
+            /**
+             * 释放所有动态图集页（可在大场景切换或上下文重建时调用）
+             */
+            DynamicAtlasManager.reset = function () {
+                for (var i = 0; i < this._glPages.length; i++) {
+                    var tex = this._glPages[i].texture;
+                    if (tex && egret.WebGLUtils && egret.WebGLUtils.deleteWebGLTexture) {
+                        egret.WebGLUtils.deleteWebGLTexture(tex);
+                    }
+                }
+                this._glPages.length = 0;
+                this._glEpoch = -1;
+                var gpuCtx = egret.Capabilities.renderMode === "webgpu" ? web.WebGPURenderContext.getInstance() : null;
+                for (var i = 0; i < this._gpuPages.length; i++) {
+                    var tex = this._gpuPages[i].texture;
+                    if (tex) {
+                        if (gpuCtx) {
+                            gpuCtx.deleteGPUTexture(tex);
+                        }
+                        else if (tex.destroy) {
+                            tex.destroy();
+                        }
+                    }
+                }
+                this._gpuPages.length = 0;
+                this._gpuEpoch = -1;
+            };
+            /**
+             * 获取当前动态图集统计信息（方便控制台排查合图效果）
+             */
+            DynamicAtlasManager.getStats = function () {
+                var glSprites = 0;
+                for (var i = 0; i < this._glPages.length; i++)
+                    glSprites += this._glPages[i].spriteCount;
+                var gpuSprites = 0;
+                for (var i = 0; i < this._gpuPages.length; i++)
+                    gpuSprites += this._gpuPages[i].spriteCount;
+                return {
+                    enabled: this.enabled,
+                    glPages: this._glPages.length,
+                    glSprites: glSprites,
+                    gpuPages: this._gpuPages.length,
+                    gpuSprites: gpuSprites,
+                    pageSize: this.pageSize,
+                    maxFrameSize: this.maxFrameSize
+                };
+            };
+            /** 是否启用动态合图（默认开启） */
+            DynamicAtlasManager.enabled = true;
+            /** 允许合入动态图集的单图最大边长（像素） */
+            DynamicAtlasManager.maxFrameSize = 256;
+            /** 单页动态图集尺寸（会自动钳制到设备 MAX_TEXTURE_SIZE） */
+            DynamicAtlasManager.pageSize = 2048;
+            /** 最大动态图集页数（超出后自动回退为独立纹理） */
+            DynamicAtlasManager.maxAtlasCount = 4;
+            /** 图元间距（像素），防止双线性采样边缘渗色 */
+            DynamicAtlasManager.padding = 2;
+            DynamicAtlasManager._glPages = [];
+            DynamicAtlasManager._glEpoch = -1;
+            DynamicAtlasManager._gpuPages = [];
+            DynamicAtlasManager._gpuEpoch = -1;
+            return DynamicAtlasManager;
+        }());
+        web.DynamicAtlasManager = DynamicAtlasManager;
+        __reflect(DynamicAtlasManager.prototype, "egret.web.DynamicAtlasManager");
+    })(web = egret.web || (egret.web = {}));
+})(egret || (egret = {}));
+//////////////////////////////////////////////////////////////////////////////////////
+//
+//  Copyright (c) 2014-present, Egret Technology.
+//  All rights reserved.
+//  Redistribution and use in source and binary forms, with or without
+//  modification, are permitted provided that the following conditions are met:
+//
+//     * Redistributions of source code must retain the above copyright
+//       notice, this list of conditions and the following disclaimer.
+//     * Redistributions in binary form must reproduce the above copyright
+//       notice, this list of conditions and the following disclaimer in the
+//       documentation and/or other materials provided with the distribution.
+//     * Neither the name of the Egret nor the
+//       names of its contributors may be used to endorse or promote products
+//       derived from this software without specific prior written permission.
+//
+//  THIS SOFTWARE IS PROVIDED BY EGRET AND CONTRIBUTORS "AS IS" AND ANY EXPRESS
+//  OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+//  OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+//  IN NO EVENT SHALL EGRET AND CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+//  INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+//  LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;LOSS OF USE, DATA,
+//  OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+//  LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+//  NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE,
+//  EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+//////////////////////////////////////////////////////////////////////////////////////
+var egret;
+(function (egret) {
+    var web;
+    (function (web) {
         //TO DO
         var debugLogCompressedTextureNotSupported = {};
         /**
@@ -6914,8 +7270,13 @@ var egret;
                     }
                     if (bitmapData.$deleteSource && bitmapData.webGLTexture) {
                         if (bitmapData.source) {
-                            // WeChat Memory leakage bug
-                            bitmapData.source.src = '';
+                            if (typeof bitmapData.source.close === "function") {
+                                bitmapData.source.close();
+                            }
+                            else if (bitmapData.source.src) {
+                                // WeChat Memory leakage bug
+                                bitmapData.source.src = '';
+                            }
                             bitmapData.source = null;
                         }
                         bitmapData.clearCompressedTextureData();
@@ -6986,11 +7347,21 @@ var egret;
                     buffer.useOffset();
                     buffer.transform(1, 0, 0, -1, 0, destHeight + destY * 2); // 翻转
                 }
-                else if (!image.source && !image.webGLTexture) {
-                    return;
-                }
                 else {
-                    texture = this.getWebGLTexture(image);
+                    var atlasEntry = web.DynamicAtlasManager.getOrInsertWebGL(this, image, imageSourceWidth, imageSourceHeight);
+                    if (atlasEntry) {
+                        texture = atlasEntry.texture;
+                        sourceX += atlasEntry.x;
+                        sourceY += atlasEntry.y;
+                        imageSourceWidth = atlasEntry.pageWidth;
+                        imageSourceHeight = atlasEntry.pageHeight;
+                    }
+                    else if (!image.source && !image.webGLTexture) {
+                        return;
+                    }
+                    else {
+                        texture = this.getWebGLTexture(image);
+                    }
                 }
                 if (!texture) {
                     return;
@@ -7022,11 +7393,21 @@ var egret;
                     buffer.useOffset();
                     buffer.transform(1, 0, 0, -1, 0, destHeight + destY * 2); // 翻转
                 }
-                else if (!image.source && !image.webGLTexture) {
-                    return;
-                }
                 else {
-                    texture = this.getWebGLTexture(image);
+                    var atlasEntry = web.DynamicAtlasManager.getOrInsertWebGL(this, image, imageSourceWidth, imageSourceHeight);
+                    if (atlasEntry) {
+                        texture = atlasEntry.texture;
+                        sourceX += atlasEntry.x;
+                        sourceY += atlasEntry.y;
+                        imageSourceWidth = atlasEntry.pageWidth;
+                        imageSourceHeight = atlasEntry.pageHeight;
+                    }
+                    else if (!image.source && !image.webGLTexture) {
+                        return;
+                    }
+                    else {
+                        texture = this.getWebGLTexture(image);
+                    }
                 }
                 if (!texture) {
                     return;
@@ -11894,14 +12275,24 @@ var egret;
                     // RenderTarget 纹理（RenderTexture / cacheAsBitmap）
                     gpuTexture = image["texture"] || image.source["texture"];
                 }
-                else if (image["gpuTexture"] && image["gpuTexture"]["_deviceEpoch"] === this.deviceEpoch) {
-                    gpuTexture = image["gpuTexture"];
-                }
-                else if (!image.source && !image.hasCompressed2d()) {
-                    return;
-                }
                 else {
-                    gpuTexture = this.getGPUTexture(image);
+                    var atlasEntry = web.DynamicAtlasManager.getOrInsertWebGPU(this, image, imageSourceWidth, imageSourceHeight);
+                    if (atlasEntry) {
+                        gpuTexture = atlasEntry.texture;
+                        sourceX += atlasEntry.x;
+                        sourceY += atlasEntry.y;
+                        imageSourceWidth = atlasEntry.pageWidth;
+                        imageSourceHeight = atlasEntry.pageHeight;
+                    }
+                    else if (image["gpuTexture"] && image["gpuTexture"]["_deviceEpoch"] === this.deviceEpoch) {
+                        gpuTexture = image["gpuTexture"];
+                    }
+                    else if (!image.source && !image.hasCompressed2d()) {
+                        return;
+                    }
+                    else {
+                        gpuTexture = this.getGPUTexture(image);
+                    }
                 }
                 if (!gpuTexture) {
                     return;
@@ -11918,14 +12309,24 @@ var egret;
                     // RenderTarget 纹理（RenderTexture / cacheAsBitmap）
                     gpuTexture = image["texture"] || image.source["texture"];
                 }
-                else if (image["gpuTexture"] && image["gpuTexture"]["_deviceEpoch"] === this.deviceEpoch) {
-                    gpuTexture = image["gpuTexture"];
-                }
-                else if (!image.source && !image.hasCompressed2d()) {
-                    return;
-                }
                 else {
-                    gpuTexture = this.getGPUTexture(image);
+                    var atlasEntry = web.DynamicAtlasManager.getOrInsertWebGPU(this, image, imageSourceWidth, imageSourceHeight);
+                    if (atlasEntry) {
+                        gpuTexture = atlasEntry.texture;
+                        sourceX += atlasEntry.x;
+                        sourceY += atlasEntry.y;
+                        imageSourceWidth = atlasEntry.pageWidth;
+                        imageSourceHeight = atlasEntry.pageHeight;
+                    }
+                    else if (image["gpuTexture"] && image["gpuTexture"]["_deviceEpoch"] === this.deviceEpoch) {
+                        gpuTexture = image["gpuTexture"];
+                    }
+                    else if (!image.source && !image.hasCompressed2d()) {
+                        return;
+                    }
+                    else {
+                        gpuTexture = this.getGPUTexture(image);
+                    }
                 }
                 if (!gpuTexture) {
                     return;
@@ -12115,12 +12516,7 @@ var egret;
                     texture = this.createTexture(bitmapData);
                     return texture;
                 }
-                if (source instanceof HTMLCanvasElement) {
-                    this.device.queue.copyExternalImageToTexture({ source: source }, { texture: texture, premultipliedAlpha: true }, { width: width, height: height });
-                }
-                else if (source instanceof HTMLImageElement) {
-                    this.device.queue.copyExternalImageToTexture({ source: source }, { texture: texture, premultipliedAlpha: true }, { width: width, height: height });
-                }
+                this.device.queue.copyExternalImageToTexture({ source: source }, { texture: texture, premultipliedAlpha: true }, { width: width, height: height });
                 return texture;
             };
             /**
@@ -12210,7 +12606,12 @@ var egret;
                     }
                     if (bitmapData.$deleteSource && bitmapData["gpuTexture"]) {
                         if (bitmapData.source) {
-                            bitmapData.source.src = '';
+                            if (typeof bitmapData.source.close === "function") {
+                                bitmapData.source.close();
+                            }
+                            else if (bitmapData.source.src) {
+                                bitmapData.source.src = '';
+                            }
                             bitmapData.source = null;
                         }
                         bitmapData.clearCompressedTextureData();

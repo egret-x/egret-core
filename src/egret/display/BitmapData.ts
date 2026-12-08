@@ -264,6 +264,14 @@ namespace egret {
             if (this.source && this.source.dispose) {
                 this.source.dispose();
             }
+            // 清除动态图集条目引用（共享页纹理不由单图销毁）
+            if (this["$dynamicAtlasEntry"]) {
+                this["$dynamicAtlasEntry"] = null;
+            }
+            // ImageBitmap 显式释放解码缓冲
+            if (this.source && typeof this.source.close === "function") {
+                this.source.close();
+            }
             // WeChat Memory leakage bug
             if (this.source && this.source.src) {
                 this.source.src = "";

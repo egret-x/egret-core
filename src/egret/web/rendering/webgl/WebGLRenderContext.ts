@@ -641,8 +641,12 @@ namespace egret.web {
                 }
                 if (bitmapData.$deleteSource && bitmapData.webGLTexture) {
                     if (bitmapData.source) {
-                        // WeChat Memory leakage bug
-                        bitmapData.source.src = '';
+                        if (typeof bitmapData.source.close === "function") {
+                            bitmapData.source.close();
+                        } else if (bitmapData.source.src) {
+                            // WeChat Memory leakage bug
+                            bitmapData.source.src = '';
+                        }
                         bitmapData.source = null;
                     }
                     bitmapData.clearCompressedTextureData();
@@ -716,10 +720,19 @@ namespace egret.web {
                 offsetY = buffer.$offsetY;
                 buffer.useOffset();
                 buffer.transform(1, 0, 0, -1, 0, destHeight + destY * 2);// 翻转
-            } else if (!image.source && !image.webGLTexture) {
-                return;
             } else {
-                texture = this.getWebGLTexture(image);
+                const atlasEntry = DynamicAtlasManager.getOrInsertWebGL(this, image, imageSourceWidth, imageSourceHeight);
+                if (atlasEntry) {
+                    texture = atlasEntry.texture;
+                    sourceX += atlasEntry.x;
+                    sourceY += atlasEntry.y;
+                    imageSourceWidth = atlasEntry.pageWidth;
+                    imageSourceHeight = atlasEntry.pageHeight;
+                } else if (!image.source && !image.webGLTexture) {
+                    return;
+                } else {
+                    texture = this.getWebGLTexture(image);
+                }
             }
 
             if (!texture) {
@@ -764,10 +777,19 @@ namespace egret.web {
                 offsetY = buffer.$offsetY;
                 buffer.useOffset();
                 buffer.transform(1, 0, 0, -1, 0, destHeight + destY * 2);// 翻转
-            } else if (!image.source && !image.webGLTexture) {
-                return;
             } else {
-                texture = this.getWebGLTexture(image);
+                const atlasEntry = DynamicAtlasManager.getOrInsertWebGL(this, image, imageSourceWidth, imageSourceHeight);
+                if (atlasEntry) {
+                    texture = atlasEntry.texture;
+                    sourceX += atlasEntry.x;
+                    sourceY += atlasEntry.y;
+                    imageSourceWidth = atlasEntry.pageWidth;
+                    imageSourceHeight = atlasEntry.pageHeight;
+                } else if (!image.source && !image.webGLTexture) {
+                    return;
+                } else {
+                    texture = this.getWebGLTexture(image);
+                }
             }
 
             if (!texture) {

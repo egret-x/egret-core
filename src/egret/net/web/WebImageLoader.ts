@@ -74,6 +74,12 @@ namespace egret.web {
 
         /**
          * @private
+         * 是否优先使用 createImageBitmap 异步离线解码图片（避免主线程解码卡顿）
+         */
+        public static useImageBitmap:boolean = true;
+
+        /**
+         * @private
          */
         private currentImage:HTMLImageElement = null;
 
@@ -89,10 +95,18 @@ namespace egret.web {
 
         /**
          * @private
+         * 用于防止重入 load() 时旧的异步解码结果覆盖新请求
+         */
+        private _loadToken:number = 0;
+
+        /**
+         * @private
          * 启动一次图像加载。注意：若之前已经调用过加载请求，重新调用 load() 将终止先前的请求，并开始新的加载。
          * @param url 要加载的图像文件的地址。
          */
         public load(url:string):void {
+            this._loadToken++;
+            this.currentImage = null;
             if (Html5Capatibility._canUseBlob
                 && url.indexOf("wxLocalResource:") != 0//微信专用不能使用 blob
                 && url.indexOf("data:") != 0
@@ -122,6 +136,25 @@ namespace egret.web {
         private onBlobLoaded(event:egret.Event):void {
             let blob:Blob = this.request.response;
             this.request = undefined;
+            if (WebImageLoader.useImageBitmap && typeof window !== "undefined" && typeof (window as any).createImageBitmap === "function") {
+                const token = this._loadToken;
+                (window as any).createImageBitmap(blob).then((imageBitmap: any) => {
+                    if (token !== this._loadToken) {
+                        if (imageBitmap && typeof imageBitmap.close === "function") {
+                            imageBitmap.close();
+                        }
+                        return;
+                    }
+                    this.data = new egret.BitmapData(imageBitmap);
+                    this.dispatchEventWith(Event.COMPLETE);
+                }).catch(() => {
+                    if (token !== this._loadToken) {
+                        return;
+                    }
+                    this.loadImage(winURL.createObjectURL(blob));
+                });
+                return;
+            }
             this.loadImage(winURL.createObjectURL(blob));
         }
 
