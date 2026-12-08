@@ -79,13 +79,15 @@ namespace egret.web {
 
             this.nestLevel--;
             if (this.nestLevel === 0) {
-                //最大缓存6个渲染缓冲
-                if (renderBufferPool.length > 6) {
-                    renderBufferPool.length = 6;
-                }
-                let length = renderBufferPool.length;
-                for (let i = 0; i < length; i++) {
-                    renderBufferPool[i].resize(0, 0);
+                // 最大缓存8个渲染缓冲，超出部分释放显存，保留原尺寸供下帧精确复用（避免每帧resize(0,0)反复重建FBO）
+                if (renderBufferPool.length > 8) {
+                    for (let i = 8; i < renderBufferPool.length; i++) {
+                        const buf = renderBufferPool[i];
+                        if (buf.rootRenderTarget && buf.rootRenderTarget.dispose) {
+                            buf.rootRenderTarget.dispose();
+                        }
+                    }
+                    renderBufferPool.length = 8;
                 }
             }
             return drawCall;
@@ -983,12 +985,29 @@ namespace egret.web {
                 }
             }
             else {
+                let existingAtlas: DynamicAtlasEntry = node["$textAtlasEntry"];
+                if (existingAtlas && (existingAtlas.backend !== "webgl" || existingAtlas.epoch !== buffer.context.glID)) {
+                    node["$textAtlasEntry"] = null;
+                    existingAtlas = null;
+                    node.dirtyRender = true;
+                }
+                let drawBufW = width;
+                let drawBufH = height;
+                if (node.dirtyRender && existingAtlas) {
+                    const allocW = existingAtlas.allocWidth || existingAtlas.width;
+                    const allocH = existingAtlas.allocHeight || existingAtlas.height;
+                    if (Math.ceil(width) <= allocW && Math.ceil(height) <= allocH) {
+                        // 复用原位动态图集槽位时按槽位尺寸清空Canvas，防止缩小时残留旧像素
+                        drawBufW = allocW;
+                        drawBufH = allocH;
+                    }
+                }
                 if (!this.canvasRenderBuffer || !this.canvasRenderBuffer.context) {
                     this.canvasRenderer = new CanvasRenderer();
-                    this.canvasRenderBuffer = new CanvasRenderBuffer(width, height);
+                    this.canvasRenderBuffer = new CanvasRenderBuffer(drawBufW, drawBufH);
                 }
                 else if (node.dirtyRender) {
-                    this.canvasRenderBuffer.resize(width, height);
+                    this.canvasRenderBuffer.resize(drawBufW, drawBufH);
                 }
             }
             if (!this.canvasRenderBuffer.context) {
@@ -1012,30 +1031,49 @@ namespace egret.web {
             if (node.dirtyRender) {
                 let surface = this.canvasRenderBuffer.surface;
                 this.canvasRenderer.renderText(node, this.canvasRenderBuffer.context);
+                const contentW = Math.min(surface.width, Math.ceil(width) || surface.width);
+                const contentH = Math.min(surface.height, Math.ceil(height) || surface.height);
 
                 if (this.wxiOS10) {
                     surface["isCanvas"] = true;
                     node.$texture = surface;
+                    node.$textureWidth = surface.width;
+                    node.$textureHeight = surface.height;
                 }
                 else {
-                    // 拷贝canvas到texture
-                    let texture = node.$texture;
-                    if (!texture) {
-                        texture = buffer.context.createTexture(<BitmapData><any>surface);
-                        node.$texture = texture;
+                    let atlasEntry: DynamicAtlasEntry = null;
+                    if (!node.$texture) {
+                        atlasEntry = DynamicAtlasManager.insertOrUpdateTextWebGL(buffer.context, surface, node["$textAtlasEntry"], contentW, contentH);
+                    }
+                    if (atlasEntry) {
+                        node["$textAtlasEntry"] = atlasEntry;
+                        node.$textureWidth = atlasEntry.width;
+                        node.$textureHeight = atlasEntry.height;
                     } else {
-                        // 重新拷贝新的图像
-                        buffer.context.updateTexture(texture, <BitmapData><any>surface);
+                        node["$textAtlasEntry"] = null;
+                        // 拷贝canvas到独立texture
+                        let texture = node.$texture;
+                        if (!texture) {
+                            texture = buffer.context.createTexture(<BitmapData><any>surface);
+                            node.$texture = texture;
+                        } else {
+                            // 重新拷贝新的图像
+                            buffer.context.updateTexture(texture, <BitmapData><any>surface);
+                        }
+                        node.$textureWidth = surface.width;
+                        node.$textureHeight = surface.height;
                     }
                 }
-                // 保存材质尺寸
-                node.$textureWidth = surface.width;
-                node.$textureHeight = surface.height;
             }
 
-            let textureWidth = node.$textureWidth;
-            let textureHeight = node.$textureHeight;
-            buffer.context.drawTexture(node.$texture, 0, 0, textureWidth, textureHeight, 0, 0, textureWidth / canvasScaleX, textureHeight / canvasScaleY, textureWidth, textureHeight);
+            let textAtlas: DynamicAtlasEntry = node["$textAtlasEntry"];
+            if (textAtlas && textAtlas.backend === "webgl" && textAtlas.epoch === buffer.context.glID) {
+                buffer.context.drawTexture(textAtlas.texture, textAtlas.x, textAtlas.y, textAtlas.width, textAtlas.height, 0, 0, textAtlas.width / canvasScaleX, textAtlas.height / canvasScaleY, textAtlas.pageWidth, textAtlas.pageHeight);
+            } else {
+                let textureWidth = node.$textureWidth;
+                let textureHeight = node.$textureHeight;
+                buffer.context.drawTexture(node.$texture, 0, 0, textureWidth, textureHeight, 0, 0, textureWidth / canvasScaleX, textureHeight / canvasScaleY, textureWidth, textureHeight);
+            }
 
             if (x || y) {
                 if (node.dirtyRender) {
@@ -1201,16 +1239,7 @@ namespace egret.web {
          * @private
          */
         private createRenderBuffer(width: number, height: number): WebGLRenderBuffer {
-            let buffer = renderBufferPool.pop();
-            if (buffer) {
-                buffer.resize(width, height);
-                buffer.setTransform(1, 0, 0, 1, 0, 0);
-            }
-            else {
-                buffer = new WebGLRenderBuffer(width, height);
-                buffer.$computeDrawCall = false;
-            }
-            return buffer;
+            return WebGLRenderBuffer.create(width, height);
         }
 
 

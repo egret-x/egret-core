@@ -419,6 +419,7 @@ namespace egret.web {
             this.vertexBufferByteLength = 0;
             this.bindIndices = false;
             this.currentProgram = null;
+            this._currentBlendMode = null;
             this.initWebGL();
             let gl = this.context;
             if (gl) {
@@ -1199,6 +1200,10 @@ namespace egret.web {
             }
         }
 
+        private _projVec2: { x: number, y: number } = { x: 0, y: 0 };
+        private _texSizeVec2: { x: number, y: number } = { x: 0, y: 0 };
+        private _currentBlendMode: string = null;
+
         private syncUniforms(program: EgretWebGLProgram, filter: Filter, textureWidth: number, textureHeight: number): void {
             let uniforms = program.uniforms;
             let isCustomFilter: boolean = filter && filter.type === "custom";
@@ -1207,9 +1212,13 @@ namespace egret.web {
                     continue;
                 }
                 if (key === "projectionVector") {
-                    uniforms[key].setValue({ x: this.projectionX, y: this.projectionY });
+                    this._projVec2.x = this.projectionX;
+                    this._projVec2.y = this.projectionY;
+                    uniforms[key].setValue(this._projVec2);
                 } else if (key === "uTextureSize") {
-                    uniforms[key].setValue({ x: textureWidth, y: textureHeight });
+                    this._texSizeVec2.x = textureWidth;
+                    this._texSizeVec2.y = textureHeight;
+                    uniforms[key].setValue(this._texSizeVec2);
                 } else if (key === "uSampler") {
                     uniforms[key].setValue(0);
                 }
@@ -1342,10 +1351,14 @@ namespace egret.web {
          * 设置混色
          */
         private setBlendMode(value: string): void {
+            if (this._currentBlendMode === value) {
+                return;
+            }
             let gl: any = this.context;
             let blendModeWebGL = WebGLRenderContext.blendModesForGL[value];
             if (blendModeWebGL) {
                 gl.blendFunc(blendModeWebGL[0], blendModeWebGL[1]);
+                this._currentBlendMode = value;
             }
         }
 
@@ -1494,6 +1507,7 @@ namespace egret.web {
             gl.enable(gl.BLEND);
             gl.disable(gl.STENCIL_TEST);
             gl.colorMask(true, true, true, true);
+            this._currentBlendMode = null;
             this.setBlendMode("source-over");
             // 目前只使用0号材质单元，默认开启
             gl.activeTexture(gl.TEXTURE0);

@@ -100,6 +100,9 @@ namespace egret.web {
         private _primitiveBindGroup: GPUBindGroup = null;
         private _textureBindGroupLinear: Map<GPUTexture, GPUBindGroup> = new Map();
         private _textureBindGroupNearest: Map<GPUTexture, GPUBindGroup> = new Map();
+        private _batchBindGroupCache: Map<string, GPUBindGroup> = new Map();
+        private _nextGpuTexId: number = 1;
+        private static readonly BATCH_BINDGROUP_CACHE_MAX: number = 256;
 
         // ===== 混合模式映射 =====
         public static blendModesForGPU: { [key: string]: GPUBlendState } = null;
@@ -186,6 +189,7 @@ namespace egret.web {
                 this.textureViewCache.clear();
                 this._textureBindGroupLinear.clear();
                 this._textureBindGroupNearest.clear();
+                this._batchBindGroupCache.clear();
                 this._primitiveBindGroup = null;
                 this.pipelineCache = {};
                 this.shaderModuleCache = {};
@@ -1073,6 +1077,74 @@ namespace egret.web {
             return bindGroup;
         }
 
+        private getTextureId(texture: GPUTexture): number {
+            let id: number = texture["_gpuTexId"];
+            if (!id) {
+                id = this._nextGpuTexId++;
+                texture["_gpuTexId"] = id;
+            }
+            return id;
+        }
+
+        /**
+         * 获取或创建8纹理合批BindGroup（基于纹理ID+采样模式的LRU缓存，避免每帧重复createBindGroup）
+         */
+        private getBatchBindGroup(textures: GPUTexture[], texCount: number, smoothing: boolean): GPUBindGroup {
+            const useLinear = smoothing !== false;
+            const fallbackView = this.defaultEmptyTextureView;
+            const t0 = (0 < texCount && textures[0] && (textures[0]["_deviceEpoch"] === undefined || textures[0]["_deviceEpoch"] === this.deviceEpoch)) ? textures[0] : null;
+            const t1 = (1 < texCount && textures[1] && (textures[1]["_deviceEpoch"] === undefined || textures[1]["_deviceEpoch"] === this.deviceEpoch)) ? textures[1] : null;
+            const t2 = (2 < texCount && textures[2] && (textures[2]["_deviceEpoch"] === undefined || textures[2]["_deviceEpoch"] === this.deviceEpoch)) ? textures[2] : null;
+            const t3 = (3 < texCount && textures[3] && (textures[3]["_deviceEpoch"] === undefined || textures[3]["_deviceEpoch"] === this.deviceEpoch)) ? textures[3] : null;
+            const t4 = (4 < texCount && textures[4] && (textures[4]["_deviceEpoch"] === undefined || textures[4]["_deviceEpoch"] === this.deviceEpoch)) ? textures[4] : null;
+            const t5 = (5 < texCount && textures[5] && (textures[5]["_deviceEpoch"] === undefined || textures[5]["_deviceEpoch"] === this.deviceEpoch)) ? textures[5] : null;
+            const t6 = (6 < texCount && textures[6] && (textures[6]["_deviceEpoch"] === undefined || textures[6]["_deviceEpoch"] === this.deviceEpoch)) ? textures[6] : null;
+            const t7 = (7 < texCount && textures[7] && (textures[7]["_deviceEpoch"] === undefined || textures[7]["_deviceEpoch"] === this.deviceEpoch)) ? textures[7] : null;
+
+            const key = (useLinear ? "L:" : "N:") +
+                (t0 ? this.getTextureId(t0) : 0) + "," +
+                (t1 ? this.getTextureId(t1) : 0) + "," +
+                (t2 ? this.getTextureId(t2) : 0) + "," +
+                (t3 ? this.getTextureId(t3) : 0) + "," +
+                (t4 ? this.getTextureId(t4) : 0) + "," +
+                (t5 ? this.getTextureId(t5) : 0) + "," +
+                (t6 ? this.getTextureId(t6) : 0) + "," +
+                (t7 ? this.getTextureId(t7) : 0);
+
+            let bindGroup = this._batchBindGroupCache.get(key);
+            if (bindGroup) {
+                // 刷新LRU顺序
+                this._batchBindGroupCache.delete(key);
+                this._batchBindGroupCache.set(key, bindGroup);
+                return bindGroup;
+            }
+
+            const sampler = useLinear ? this.samplerCache['linear'] : this.samplerCache['nearest'];
+            bindGroup = this.device.createBindGroup({
+                layout: this.bindGroupLayoutCache['texture_batch'],
+                entries: [
+                    { binding: 0, resource: { buffer: this.uniformBuffer, offset: 0, size: 16 } },
+                    { binding: 1, resource: sampler },
+                    { binding: 2, resource: t0 ? this.getTextureView(t0) : fallbackView },
+                    { binding: 3, resource: t1 ? this.getTextureView(t1) : fallbackView },
+                    { binding: 4, resource: t2 ? this.getTextureView(t2) : fallbackView },
+                    { binding: 5, resource: t3 ? this.getTextureView(t3) : fallbackView },
+                    { binding: 6, resource: t4 ? this.getTextureView(t4) : fallbackView },
+                    { binding: 7, resource: t5 ? this.getTextureView(t5) : fallbackView },
+                    { binding: 8, resource: t6 ? this.getTextureView(t6) : fallbackView },
+                    { binding: 9, resource: t7 ? this.getTextureView(t7) : fallbackView },
+                ]
+            });
+            if (this._batchBindGroupCache.size >= WebGPURenderContext.BATCH_BINDGROUP_CACHE_MAX) {
+                const oldestKey = this._batchBindGroupCache.keys().next().value;
+                if (oldestKey !== undefined) {
+                    this._batchBindGroupCache.delete(oldestKey);
+                }
+            }
+            this._batchBindGroupCache.set(key, bindGroup);
+            return bindGroup;
+        }
+
         // ===================== Buffer 栈管理 =====================
 
         public pushBuffer(buffer: WebGPURenderBuffer): void {
@@ -1138,6 +1210,7 @@ namespace egret.web {
             this.textureViewCache.clear();
             this._textureBindGroupLinear.clear();
             this._textureBindGroupNearest.clear();
+            this._batchBindGroupCache.clear();
             this._primitiveBindGroup = null;
             this._initialized = false;
             if (this.device) {
@@ -1602,6 +1675,17 @@ namespace egret.web {
              this.textureViewCache.delete(texture);
              this._textureBindGroupLinear.delete(texture);
              this._textureBindGroupNearest.delete(texture);
+             const texId = texture["_gpuTexId"];
+             if (texId && this._batchBindGroupCache.size > 0) {
+                 const tokenA = ":" + texId + ",";
+                 const tokenB = "," + texId + ",";
+                 const tokenC = "," + texId;
+                 this._batchBindGroupCache.forEach((_val, k) => {
+                     if (k.indexOf(tokenA) !== -1 || k.indexOf(tokenB) !== -1 || k.slice(-tokenC.length) === tokenC) {
+                         this._batchBindGroupCache.delete(k);
+                     }
+                 });
+             }
              
              // 不立即销毁，改为延迟销毁
              // 在下一帧的初始化时批量销毁所有待销毁的纹理
@@ -1888,38 +1972,11 @@ namespace egret.web {
                         this._dynamicOffsetScratch[0] = currentProjectionOffset;
 
                         if (!filter && data.textureCount > 1 && data.textures) {
-                            // 8纹理合批管线
+                            // 8纹理合批管线（复用LRU缓存的GPUBindGroup）
                             let pipeline = this.getTextureBatchPipeline(this.currentBlendMode, stencil);
                             renderPassEncoder.setPipeline(pipeline);
 
-                            let sampler = data.smoothing === false ? this.samplerCache['nearest'] : this.samplerCache['linear'];
-                            let textures = data.textures;
-                            let texCount = data.textureCount;
-                            let fallbackView = this.defaultEmptyTextureView;
-                            let v0 = (0 < texCount && textures[0] && (textures[0]["_deviceEpoch"] === undefined || textures[0]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[0]) : fallbackView;
-                            let v1 = (1 < texCount && textures[1] && (textures[1]["_deviceEpoch"] === undefined || textures[1]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[1]) : fallbackView;
-                            let v2 = (2 < texCount && textures[2] && (textures[2]["_deviceEpoch"] === undefined || textures[2]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[2]) : fallbackView;
-                            let v3 = (3 < texCount && textures[3] && (textures[3]["_deviceEpoch"] === undefined || textures[3]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[3]) : fallbackView;
-                            let v4 = (4 < texCount && textures[4] && (textures[4]["_deviceEpoch"] === undefined || textures[4]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[4]) : fallbackView;
-                            let v5 = (5 < texCount && textures[5] && (textures[5]["_deviceEpoch"] === undefined || textures[5]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[5]) : fallbackView;
-                            let v6 = (6 < texCount && textures[6] && (textures[6]["_deviceEpoch"] === undefined || textures[6]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[6]) : fallbackView;
-                            let v7 = (7 < texCount && textures[7] && (textures[7]["_deviceEpoch"] === undefined || textures[7]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[7]) : fallbackView;
-
-                            let batchBindGroup = this.device.createBindGroup({
-                                layout: this.bindGroupLayoutCache['texture_batch'],
-                                entries: [
-                                    { binding: 0, resource: { buffer: this.uniformBuffer, offset: 0, size: 16 } },
-                                    { binding: 1, resource: sampler },
-                                    { binding: 2, resource: v0 },
-                                    { binding: 3, resource: v1 },
-                                    { binding: 4, resource: v2 },
-                                    { binding: 5, resource: v3 },
-                                    { binding: 6, resource: v4 },
-                                    { binding: 7, resource: v5 },
-                                    { binding: 8, resource: v6 },
-                                    { binding: 9, resource: v7 },
-                                ]
-                            });
+                            let batchBindGroup = this.getBatchBindGroup(data.textures, data.textureCount, data.smoothing !== false);
                             renderPassEncoder.setBindGroup(0, batchBindGroup, this._dynamicOffsetScratch);
 
                             if (stencil) {

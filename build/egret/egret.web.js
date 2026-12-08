@@ -6664,6 +6664,146 @@ var egret;
                 return entry;
             };
             /**
+             * WebGL / WebGL2：将小尺寸文本 Canvas 合入动态图集（同尺寸或缩小支持原位覆盖更新，超限时返回 null 回退独立纹理）
+             */
+            DynamicAtlasManager.insertOrUpdateTextWebGL = function (ctx, surface, existingEntry, contentWidth, contentHeight) {
+                if (!this.enabled || !ctx || !ctx.context || !surface)
+                    return null;
+                if (contentWidth <= 0 || contentHeight <= 0 || surface.width <= 0 || surface.height <= 0)
+                    return null;
+                if (surface.width > this.maxFrameSize || surface.height > this.maxFrameSize)
+                    return null;
+                var epoch = ctx.glID;
+                if (this._glEpoch !== epoch) {
+                    this._glPages.length = 0;
+                    this._glEpoch = epoch;
+                }
+                var gl = ctx.context;
+                if (existingEntry && existingEntry.backend === "webgl" && existingEntry.epoch === epoch) {
+                    var allocW = existingEntry.allocWidth || existingEntry.width;
+                    var allocH = existingEntry.allocHeight || existingEntry.height;
+                    if (surface.width <= allocW && surface.height <= allocH) {
+                        gl.bindTexture(gl.TEXTURE_2D, existingEntry.texture);
+                        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
+                        gl.texSubImage2D(gl.TEXTURE_2D, 0, existingEntry.x, existingEntry.y, gl.RGBA, gl.UNSIGNED_BYTE, surface);
+                        existingEntry.width = contentWidth;
+                        existingEntry.height = contentHeight;
+                        return existingEntry;
+                    }
+                    // 文本变大超出原槽位，回退到独立纹理避免泄漏动态图集空间
+                    return null;
+                }
+                var size = Math.min(this.pageSize, ctx.$maxTextureSize || 2048);
+                var slot = this.allocateSlot(this._glPages, surface.width, surface.height, function () {
+                    var tex = gl.createTexture();
+                    if (!tex)
+                        return null;
+                    tex[egret.glContext] = gl;
+                    tex[egret.UNPACK_PREMULTIPLY_ALPHA_WEBGL] = true;
+                    tex["smoothing"] = true;
+                    gl.bindTexture(gl.TEXTURE_2D, tex);
+                    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
+                    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                    return {
+                        texture: tex,
+                        width: size,
+                        height: size,
+                        cursorX: 0,
+                        cursorY: 0,
+                        rowHeight: 0,
+                        spriteCount: 0
+                    };
+                });
+                if (!slot)
+                    return null;
+                gl.bindTexture(gl.TEXTURE_2D, slot.page.texture);
+                gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
+                gl.texSubImage2D(gl.TEXTURE_2D, 0, slot.x, slot.y, gl.RGBA, gl.UNSIGNED_BYTE, surface);
+                return {
+                    texture: slot.page.texture,
+                    x: slot.x,
+                    y: slot.y,
+                    width: contentWidth,
+                    height: contentHeight,
+                    allocWidth: surface.width,
+                    allocHeight: surface.height,
+                    pageWidth: slot.page.width,
+                    pageHeight: slot.page.height,
+                    epoch: epoch,
+                    backend: "webgl"
+                };
+            };
+            /**
+             * WebGPU：将小尺寸文本 Canvas 合入动态图集（同尺寸或缩小支持原位覆盖更新，超限时返回 null 回退独立纹理）
+             */
+            DynamicAtlasManager.insertOrUpdateTextWebGPU = function (ctx, surface, existingEntry, contentWidth, contentHeight) {
+                if (!this.enabled || !ctx || !ctx.device || !surface)
+                    return null;
+                if (contentWidth <= 0 || contentHeight <= 0 || surface.width <= 0 || surface.height <= 0)
+                    return null;
+                if (surface.width > this.maxFrameSize || surface.height > this.maxFrameSize)
+                    return null;
+                var epoch = ctx.deviceEpoch;
+                if (this._gpuEpoch !== epoch) {
+                    this._gpuPages.length = 0;
+                    this._gpuEpoch = epoch;
+                }
+                var device = ctx.device;
+                if (existingEntry && existingEntry.backend === "webgpu" && existingEntry.epoch === epoch) {
+                    var allocW = existingEntry.allocWidth || existingEntry.width;
+                    var allocH = existingEntry.allocHeight || existingEntry.height;
+                    if (surface.width <= allocW && surface.height <= allocH) {
+                        device.queue.copyExternalImageToTexture({ source: surface }, { texture: existingEntry.texture, origin: { x: existingEntry.x, y: existingEntry.y }, premultipliedAlpha: true }, { width: surface.width, height: surface.height });
+                        existingEntry.width = contentWidth;
+                        existingEntry.height = contentHeight;
+                        return existingEntry;
+                    }
+                    return null;
+                }
+                var size = Math.min(this.pageSize, ctx.$maxTextureSize || 2048);
+                var slot = this.allocateSlot(this._gpuPages, surface.width, surface.height, function () {
+                    var tex = device.createTexture({
+                        size: { width: size, height: size },
+                        format: ctx.preferredFormat,
+                        usage: GPUTextureUsage.TEXTURE_BINDING |
+                            GPUTextureUsage.COPY_DST |
+                            GPUTextureUsage.RENDER_ATTACHMENT,
+                    });
+                    tex[egret.UNPACK_PREMULTIPLY_ALPHA_WEBGL] = true;
+                    tex["_deviceEpoch"] = epoch;
+                    tex["smoothing"] = true;
+                    return {
+                        texture: tex,
+                        width: size,
+                        height: size,
+                        cursorX: 0,
+                        cursorY: 0,
+                        rowHeight: 0,
+                        spriteCount: 0
+                    };
+                });
+                if (!slot)
+                    return null;
+                device.queue.copyExternalImageToTexture({ source: surface }, { texture: slot.page.texture, origin: { x: slot.x, y: slot.y }, premultipliedAlpha: true }, { width: surface.width, height: surface.height });
+                return {
+                    texture: slot.page.texture,
+                    x: slot.x,
+                    y: slot.y,
+                    width: contentWidth,
+                    height: contentHeight,
+                    allocWidth: surface.width,
+                    allocHeight: surface.height,
+                    pageWidth: slot.page.width,
+                    pageHeight: slot.page.height,
+                    epoch: epoch,
+                    backend: "webgpu"
+                };
+            };
+            /**
              * 释放所有动态图集页（可在大场景切换或上下文重建时调用）
              */
             DynamicAtlasManager.reset = function () {
@@ -6788,6 +6928,9 @@ var egret;
                 this.triangleCountPerQuad = 2;
                 this.dataCountPerVertex = 6;
                 this.maxBatchTextures = 8;
+                this._projVec2 = { x: 0, y: 0 };
+                this._texSizeVec2 = { x: 0, y: 0 };
+                this._currentBlendMode = null;
                 this.vertSize = 6;
                 //for 3D&2D
                 /**
@@ -6805,6 +6948,7 @@ var egret;
                     gl.enable(gl.BLEND);
                     gl.disable(gl.STENCIL_TEST);
                     gl.colorMask(true, true, true, true);
+                    this._currentBlendMode = null;
                     this.setBlendMode("source-over");
                     // 目前只使用0号材质单元，默认开启
                     gl.activeTexture(gl.TEXTURE0);
@@ -7066,6 +7210,7 @@ var egret;
                 this.vertexBufferByteLength = 0;
                 this.bindIndices = false;
                 this.currentProgram = null;
+                this._currentBlendMode = null;
                 this.initWebGL();
                 var gl = this.context;
                 if (gl) {
@@ -7771,10 +7916,14 @@ var egret;
                         continue;
                     }
                     if (key === "projectionVector") {
-                        uniforms[key].setValue({ x: this.projectionX, y: this.projectionY });
+                        this._projVec2.x = this.projectionX;
+                        this._projVec2.y = this.projectionY;
+                        uniforms[key].setValue(this._projVec2);
                     }
                     else if (key === "uTextureSize") {
-                        uniforms[key].setValue({ x: textureWidth, y: textureHeight });
+                        this._texSizeVec2.x = textureWidth;
+                        this._texSizeVec2.y = textureHeight;
+                        uniforms[key].setValue(this._texSizeVec2);
                     }
                     else if (key === "uSampler") {
                         uniforms[key].setValue(0);
@@ -7891,10 +8040,14 @@ var egret;
              * 设置混色
              */
             WebGLRenderContext.prototype.setBlendMode = function (value) {
+                if (this._currentBlendMode === value) {
+                    return;
+                }
                 var gl = this.context;
                 var blendModeWebGL = WebGLRenderContext.blendModesForGL[value];
                 if (blendModeWebGL) {
                     gl.blendFunc(blendModeWebGL[0], blendModeWebGL[1]);
+                    this._currentBlendMode = value;
                 }
             };
             /**
@@ -8371,14 +8524,29 @@ var egret;
                 matrix.ty = sMatrix.ty;
             };
             /**
-             * 创建一个buffer实例
+             * 创建一个buffer实例（优先按尺寸精确/就近匹配，避免每帧反复销毁重建FBO纹理）
              */
             WebGLRenderBuffer.create = function (width, height) {
-                var buffer = web.renderBufferPool.pop();
-                // width = Math.min(width, 1024);
-                // height = Math.min(height, 1024);
-                if (buffer) {
-                    buffer.resize(width, height);
+                var targetW = Math.ceil(width) || 1;
+                var targetH = Math.ceil(height) || 1;
+                var bestIdx = -1;
+                var bestDiff = Infinity;
+                for (var i = web.renderBufferPool.length - 1; i >= 0; i--) {
+                    var candidate = web.renderBufferPool[i];
+                    if (candidate.width === targetW && candidate.height === targetH) {
+                        bestIdx = i;
+                        break;
+                    }
+                    var diff = Math.abs(candidate.width * candidate.height - targetW * targetH);
+                    if (diff < bestDiff) {
+                        bestDiff = diff;
+                        bestIdx = i;
+                    }
+                }
+                var buffer = null;
+                if (bestIdx >= 0) {
+                    buffer = web.renderBufferPool.splice(bestIdx, 1)[0];
+                    buffer.resize(targetW, targetH);
                     var matrix = buffer.globalMatrix;
                     matrix.a = 1;
                     matrix.b = 0;
@@ -8387,11 +8555,12 @@ var egret;
                     matrix.tx = 0;
                     matrix.ty = 0;
                     buffer.globalAlpha = 1;
+                    buffer.globalTintColor = 0xFFFFFF;
                     buffer.$offsetX = 0;
                     buffer.$offsetY = 0;
                 }
                 else {
-                    buffer = new WebGLRenderBuffer(width, height);
+                    buffer = new WebGLRenderBuffer(targetW, targetH);
                     buffer.$computeDrawCall = false;
                 }
                 return buffer;
@@ -8400,6 +8569,12 @@ var egret;
              * 回收一个buffer实例
              */
             WebGLRenderBuffer.release = function (buffer) {
+                if (web.renderBufferPool.length >= 8) {
+                    if (buffer.rootRenderTarget && buffer.rootRenderTarget.dispose) {
+                        buffer.rootRenderTarget.dispose();
+                    }
+                    return;
+                }
                 web.renderBufferPool.push(buffer);
             };
             WebGLRenderBuffer.autoClear = true;
@@ -8486,13 +8661,15 @@ var egret;
                 egret.Matrix.release(invert);
                 this.nestLevel--;
                 if (this.nestLevel === 0) {
-                    //最大缓存6个渲染缓冲
-                    if (web.renderBufferPool.length > 6) {
-                        web.renderBufferPool.length = 6;
-                    }
-                    var length_6 = web.renderBufferPool.length;
-                    for (var i = 0; i < length_6; i++) {
-                        web.renderBufferPool[i].resize(0, 0);
+                    // 最大缓存8个渲染缓冲，超出部分释放显存，保留原尺寸供下帧精确复用（避免每帧resize(0,0)反复重建FBO）
+                    if (web.renderBufferPool.length > 8) {
+                        for (var i = 8; i < web.renderBufferPool.length; i++) {
+                            var buf = web.renderBufferPool[i];
+                            if (buf.rootRenderTarget && buf.rootRenderTarget.dispose) {
+                                buf.rootRenderTarget.dispose();
+                            }
+                        }
+                        web.renderBufferPool.length = 8;
                     }
                 }
                 return drawCall;
@@ -8558,8 +8735,8 @@ var egret;
                         //绘制排序
                         displayObject.sortChildren();
                     }
-                    var length_7 = children.length;
-                    for (var i = 0; i < length_7; i++) {
+                    var length_6 = children.length;
+                    for (var i = 0; i < length_6; i++) {
                         var child = children[i];
                         var offsetX2 = void 0;
                         var offsetY2 = void 0;
@@ -9028,8 +9205,8 @@ var egret;
                 }
                 var children = displayObject.$children;
                 if (children) {
-                    var length_8 = children.length;
-                    for (var i = 0; i < length_8; i++) {
+                    var length_7 = children.length;
+                    for (var i = 0; i < length_7; i++) {
                         var child = children[i];
                         switch (child.$renderMode) {
                             case 1 /* NONE */:
@@ -9277,7 +9454,7 @@ var egret;
                     var textBlocks = null;
                     var tb = null;
                     var page = null;
-                    for (var i = 0, length_9 = drawCommands.length; i < length_9; ++i) {
+                    for (var i = 0, length_8 = drawCommands.length; i < length_8; ++i) {
                         cmd = drawCommands[i];
                         anchorX = cmd.anchorX;
                         anchorY = cmd.anchorY;
@@ -9344,12 +9521,29 @@ var egret;
                     }
                 }
                 else {
+                    var existingAtlas = node["$textAtlasEntry"];
+                    if (existingAtlas && (existingAtlas.backend !== "webgl" || existingAtlas.epoch !== buffer.context.glID)) {
+                        node["$textAtlasEntry"] = null;
+                        existingAtlas = null;
+                        node.dirtyRender = true;
+                    }
+                    var drawBufW = width;
+                    var drawBufH = height;
+                    if (node.dirtyRender && existingAtlas) {
+                        var allocW = existingAtlas.allocWidth || existingAtlas.width;
+                        var allocH = existingAtlas.allocHeight || existingAtlas.height;
+                        if (Math.ceil(width) <= allocW && Math.ceil(height) <= allocH) {
+                            // 复用原位动态图集槽位时按槽位尺寸清空Canvas，防止缩小时残留旧像素
+                            drawBufW = allocW;
+                            drawBufH = allocH;
+                        }
+                    }
                     if (!this.canvasRenderBuffer || !this.canvasRenderBuffer.context) {
                         this.canvasRenderer = new egret.CanvasRenderer();
-                        this.canvasRenderBuffer = new web.CanvasRenderBuffer(width, height);
+                        this.canvasRenderBuffer = new web.CanvasRenderBuffer(drawBufW, drawBufH);
                     }
                     else if (node.dirtyRender) {
-                        this.canvasRenderBuffer.resize(width, height);
+                        this.canvasRenderBuffer.resize(drawBufW, drawBufH);
                     }
                 }
                 if (!this.canvasRenderBuffer.context) {
@@ -9370,29 +9564,50 @@ var egret;
                 if (node.dirtyRender) {
                     var surface = this.canvasRenderBuffer.surface;
                     this.canvasRenderer.renderText(node, this.canvasRenderBuffer.context);
+                    var contentW = Math.min(surface.width, Math.ceil(width) || surface.width);
+                    var contentH = Math.min(surface.height, Math.ceil(height) || surface.height);
                     if (this.wxiOS10) {
                         surface["isCanvas"] = true;
                         node.$texture = surface;
+                        node.$textureWidth = surface.width;
+                        node.$textureHeight = surface.height;
                     }
                     else {
-                        // 拷贝canvas到texture
-                        var texture = node.$texture;
-                        if (!texture) {
-                            texture = buffer.context.createTexture(surface);
-                            node.$texture = texture;
+                        var atlasEntry = null;
+                        if (!node.$texture) {
+                            atlasEntry = web.DynamicAtlasManager.insertOrUpdateTextWebGL(buffer.context, surface, node["$textAtlasEntry"], contentW, contentH);
+                        }
+                        if (atlasEntry) {
+                            node["$textAtlasEntry"] = atlasEntry;
+                            node.$textureWidth = atlasEntry.width;
+                            node.$textureHeight = atlasEntry.height;
                         }
                         else {
-                            // 重新拷贝新的图像
-                            buffer.context.updateTexture(texture, surface);
+                            node["$textAtlasEntry"] = null;
+                            // 拷贝canvas到独立texture
+                            var texture = node.$texture;
+                            if (!texture) {
+                                texture = buffer.context.createTexture(surface);
+                                node.$texture = texture;
+                            }
+                            else {
+                                // 重新拷贝新的图像
+                                buffer.context.updateTexture(texture, surface);
+                            }
+                            node.$textureWidth = surface.width;
+                            node.$textureHeight = surface.height;
                         }
                     }
-                    // 保存材质尺寸
-                    node.$textureWidth = surface.width;
-                    node.$textureHeight = surface.height;
                 }
-                var textureWidth = node.$textureWidth;
-                var textureHeight = node.$textureHeight;
-                buffer.context.drawTexture(node.$texture, 0, 0, textureWidth, textureHeight, 0, 0, textureWidth / canvasScaleX, textureHeight / canvasScaleY, textureWidth, textureHeight);
+                var textAtlas = node["$textAtlasEntry"];
+                if (textAtlas && textAtlas.backend === "webgl" && textAtlas.epoch === buffer.context.glID) {
+                    buffer.context.drawTexture(textAtlas.texture, textAtlas.x, textAtlas.y, textAtlas.width, textAtlas.height, 0, 0, textAtlas.width / canvasScaleX, textAtlas.height / canvasScaleY, textAtlas.pageWidth, textAtlas.pageHeight);
+                }
+                else {
+                    var textureWidth = node.$textureWidth;
+                    var textureHeight = node.$textureHeight;
+                    buffer.context.drawTexture(node.$texture, 0, 0, textureWidth, textureHeight, 0, 0, textureWidth / canvasScaleX, textureHeight / canvasScaleY, textureWidth, textureHeight);
+                }
                 if (x || y) {
                     if (node.dirtyRender) {
                         this.canvasRenderBuffer.context.setTransform(canvasScaleX, 0, 0, canvasScaleY, 0, 0);
@@ -9551,16 +9766,7 @@ var egret;
              * @private
              */
             WebGLRenderer.prototype.createRenderBuffer = function (width, height) {
-                var buffer = web.renderBufferPool.pop();
-                if (buffer) {
-                    buffer.resize(width, height);
-                    buffer.setTransform(1, 0, 0, 1, 0, 0);
-                }
-                else {
-                    buffer = new web.WebGLRenderBuffer(width, height);
-                    buffer.$computeDrawCall = false;
-                }
-                return buffer;
+                return web.WebGLRenderBuffer.create(width, height);
             };
             WebGLRenderer.prototype.renderClear = function () {
                 var renderContext = web.WebGLRenderContext.getInstance();
@@ -9882,7 +10088,7 @@ var egret;
                 }
                 //找到最合适的
                 var _sortLines = this._sortLines;
-                for (var i = 0, length_10 = _sortLines.length; i < length_10; ++i) {
+                for (var i = 0, length_9 = _sortLines.length; i < length_9; ++i) {
                     var line = _sortLines[i];
                     if (!line.isCapacityOf(textBlock)) {
                         continue;
@@ -9899,7 +10105,7 @@ var egret;
                 }
                 //现有的page中插入
                 var _pages = this._pages;
-                for (var i = 0, length_11 = _pages.length; i < length_11; ++i) {
+                for (var i = 0, length_10 = _pages.length; i < length_10; ++i) {
                     var page = _pages[i];
                     if (page.addLine(newLine)) {
                         return [page, newLine];
@@ -10220,7 +10426,7 @@ var egret;
                 var labelString = '';
                 var labelFormat = {};
                 var resultAsRenderTextBlocks = [];
-                for (var i = 0, length_12 = drawData.length; i < length_12; i += offset) {
+                for (var i = 0, length_11 = drawData.length; i < length_11; i += offset) {
                     anchorX = drawData[i + 0];
                     anchorY = drawData[i + 1];
                     labelString = drawData[i + 2];
@@ -11135,9 +11341,26 @@ var egret;
             };
             // ===== 对象池 =====
             WebGPURenderBuffer.create = function (width, height) {
-                var buffer = web.gpuRenderBufferPool.pop();
-                if (buffer) {
-                    buffer.resize(width, height);
+                var targetW = Math.ceil(width) || 1;
+                var targetH = Math.ceil(height) || 1;
+                var bestIdx = -1;
+                var bestDiff = Infinity;
+                for (var i = web.gpuRenderBufferPool.length - 1; i >= 0; i--) {
+                    var candidate = web.gpuRenderBufferPool[i];
+                    if (candidate.width === targetW && candidate.height === targetH) {
+                        bestIdx = i;
+                        break;
+                    }
+                    var diff = Math.abs(candidate.width * candidate.height - targetW * targetH);
+                    if (diff < bestDiff) {
+                        bestDiff = diff;
+                        bestIdx = i;
+                    }
+                }
+                var buffer = null;
+                if (bestIdx >= 0) {
+                    buffer = web.gpuRenderBufferPool.splice(bestIdx, 1)[0];
+                    buffer.resize(targetW, targetH);
                     var matrix = buffer.globalMatrix;
                     matrix.a = 1;
                     matrix.b = 0;
@@ -11154,12 +11377,16 @@ var egret;
                     buffer.currentTexture = null;
                 }
                 else {
-                    buffer = new WebGPURenderBuffer(width, height);
+                    buffer = new WebGPURenderBuffer(targetW, targetH);
                     buffer.$computeDrawCall = false;
                 }
                 return buffer;
             };
             WebGPURenderBuffer.release = function (buffer) {
+                if (web.gpuRenderBufferPool.length >= 8) {
+                    buffer.destroy();
+                    return;
+                }
                 web.gpuRenderBufferPool.push(buffer);
             };
             WebGPURenderBuffer.autoClear = true;
@@ -11242,6 +11469,8 @@ var egret;
                 this._primitiveBindGroup = null;
                 this._textureBindGroupLinear = new Map();
                 this._textureBindGroupNearest = new Map();
+                this._batchBindGroupCache = new Map();
+                this._nextGpuTexId = 1;
                 // ===== 当前滤镜 =====
                 this.$filter = null;
                 // ===== 当前混合模式 =====
@@ -11361,6 +11590,7 @@ var egret;
                                 this.textureViewCache.clear();
                                 this._textureBindGroupLinear.clear();
                                 this._textureBindGroupNearest.clear();
+                                this._batchBindGroupCache.clear();
                                 this._primitiveBindGroup = null;
                                 this.pipelineCache = {};
                                 this.shaderModuleCache = {};
@@ -12198,6 +12428,69 @@ var egret;
                 }
                 return bindGroup;
             };
+            WebGPURenderContext.prototype.getTextureId = function (texture) {
+                var id = texture["_gpuTexId"];
+                if (!id) {
+                    id = this._nextGpuTexId++;
+                    texture["_gpuTexId"] = id;
+                }
+                return id;
+            };
+            /**
+             * 获取或创建8纹理合批BindGroup（基于纹理ID+采样模式的LRU缓存，避免每帧重复createBindGroup）
+             */
+            WebGPURenderContext.prototype.getBatchBindGroup = function (textures, texCount, smoothing) {
+                var useLinear = smoothing !== false;
+                var fallbackView = this.defaultEmptyTextureView;
+                var t0 = (0 < texCount && textures[0] && (textures[0]["_deviceEpoch"] === undefined || textures[0]["_deviceEpoch"] === this.deviceEpoch)) ? textures[0] : null;
+                var t1 = (1 < texCount && textures[1] && (textures[1]["_deviceEpoch"] === undefined || textures[1]["_deviceEpoch"] === this.deviceEpoch)) ? textures[1] : null;
+                var t2 = (2 < texCount && textures[2] && (textures[2]["_deviceEpoch"] === undefined || textures[2]["_deviceEpoch"] === this.deviceEpoch)) ? textures[2] : null;
+                var t3 = (3 < texCount && textures[3] && (textures[3]["_deviceEpoch"] === undefined || textures[3]["_deviceEpoch"] === this.deviceEpoch)) ? textures[3] : null;
+                var t4 = (4 < texCount && textures[4] && (textures[4]["_deviceEpoch"] === undefined || textures[4]["_deviceEpoch"] === this.deviceEpoch)) ? textures[4] : null;
+                var t5 = (5 < texCount && textures[5] && (textures[5]["_deviceEpoch"] === undefined || textures[5]["_deviceEpoch"] === this.deviceEpoch)) ? textures[5] : null;
+                var t6 = (6 < texCount && textures[6] && (textures[6]["_deviceEpoch"] === undefined || textures[6]["_deviceEpoch"] === this.deviceEpoch)) ? textures[6] : null;
+                var t7 = (7 < texCount && textures[7] && (textures[7]["_deviceEpoch"] === undefined || textures[7]["_deviceEpoch"] === this.deviceEpoch)) ? textures[7] : null;
+                var key = (useLinear ? "L:" : "N:") +
+                    (t0 ? this.getTextureId(t0) : 0) + "," +
+                    (t1 ? this.getTextureId(t1) : 0) + "," +
+                    (t2 ? this.getTextureId(t2) : 0) + "," +
+                    (t3 ? this.getTextureId(t3) : 0) + "," +
+                    (t4 ? this.getTextureId(t4) : 0) + "," +
+                    (t5 ? this.getTextureId(t5) : 0) + "," +
+                    (t6 ? this.getTextureId(t6) : 0) + "," +
+                    (t7 ? this.getTextureId(t7) : 0);
+                var bindGroup = this._batchBindGroupCache.get(key);
+                if (bindGroup) {
+                    // 刷新LRU顺序
+                    this._batchBindGroupCache.delete(key);
+                    this._batchBindGroupCache.set(key, bindGroup);
+                    return bindGroup;
+                }
+                var sampler = useLinear ? this.samplerCache['linear'] : this.samplerCache['nearest'];
+                bindGroup = this.device.createBindGroup({
+                    layout: this.bindGroupLayoutCache['texture_batch'],
+                    entries: [
+                        { binding: 0, resource: { buffer: this.uniformBuffer, offset: 0, size: 16 } },
+                        { binding: 1, resource: sampler },
+                        { binding: 2, resource: t0 ? this.getTextureView(t0) : fallbackView },
+                        { binding: 3, resource: t1 ? this.getTextureView(t1) : fallbackView },
+                        { binding: 4, resource: t2 ? this.getTextureView(t2) : fallbackView },
+                        { binding: 5, resource: t3 ? this.getTextureView(t3) : fallbackView },
+                        { binding: 6, resource: t4 ? this.getTextureView(t4) : fallbackView },
+                        { binding: 7, resource: t5 ? this.getTextureView(t5) : fallbackView },
+                        { binding: 8, resource: t6 ? this.getTextureView(t6) : fallbackView },
+                        { binding: 9, resource: t7 ? this.getTextureView(t7) : fallbackView },
+                    ]
+                });
+                if (this._batchBindGroupCache.size >= WebGPURenderContext.BATCH_BINDGROUP_CACHE_MAX) {
+                    var oldestKey = this._batchBindGroupCache.keys().next().value;
+                    if (oldestKey !== undefined) {
+                        this._batchBindGroupCache.delete(oldestKey);
+                    }
+                }
+                this._batchBindGroupCache.set(key, bindGroup);
+                return bindGroup;
+            };
             // ===================== Buffer 栈管理 =====================
             WebGPURenderContext.prototype.pushBuffer = function (buffer) {
                 this.$bufferStack.push(buffer);
@@ -12254,6 +12547,7 @@ var egret;
                 this.textureViewCache.clear();
                 this._textureBindGroupLinear.clear();
                 this._textureBindGroupNearest.clear();
+                this._batchBindGroupCache.clear();
                 this._primitiveBindGroup = null;
                 this._initialized = false;
                 if (this.device) {
@@ -12640,11 +12934,23 @@ var egret;
              * 使用延迟销毁机制：先标记为待销毁，在下一个合适的时机再实际销毁
              */
             WebGPURenderContext.prototype.deleteGPUTexture = function (texture) {
+                var _this = this;
                 if (!texture)
                     return;
                 this.textureViewCache.delete(texture);
                 this._textureBindGroupLinear.delete(texture);
                 this._textureBindGroupNearest.delete(texture);
+                var texId = texture["_gpuTexId"];
+                if (texId && this._batchBindGroupCache.size > 0) {
+                    var tokenA_1 = ":" + texId + ",";
+                    var tokenB_1 = "," + texId + ",";
+                    var tokenC_1 = "," + texId;
+                    this._batchBindGroupCache.forEach(function (_val, k) {
+                        if (k.indexOf(tokenA_1) !== -1 || k.indexOf(tokenB_1) !== -1 || k.slice(-tokenC_1.length) === tokenC_1) {
+                            _this._batchBindGroupCache.delete(k);
+                        }
+                    });
+                }
                 // 不立即销毁，改为延迟销毁
                 // 在下一帧的初始化时批量销毁所有待销毁的纹理
                 if (this.texturesToDestroy.indexOf(texture) === -1) {
@@ -12909,36 +13215,10 @@ var egret;
                             var stencil = currentRenderPassHasDepthStencil;
                             this._dynamicOffsetScratch[0] = currentProjectionOffset;
                             if (!filter && data.textureCount > 1 && data.textures) {
-                                // 8纹理合批管线
+                                // 8纹理合批管线（复用LRU缓存的GPUBindGroup）
                                 var pipeline = this.getTextureBatchPipeline(this.currentBlendMode, stencil);
                                 renderPassEncoder.setPipeline(pipeline);
-                                var sampler = data.smoothing === false ? this.samplerCache['nearest'] : this.samplerCache['linear'];
-                                var textures = data.textures;
-                                var texCount = data.textureCount;
-                                var fallbackView = this.defaultEmptyTextureView;
-                                var v0 = (0 < texCount && textures[0] && (textures[0]["_deviceEpoch"] === undefined || textures[0]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[0]) : fallbackView;
-                                var v1 = (1 < texCount && textures[1] && (textures[1]["_deviceEpoch"] === undefined || textures[1]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[1]) : fallbackView;
-                                var v2 = (2 < texCount && textures[2] && (textures[2]["_deviceEpoch"] === undefined || textures[2]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[2]) : fallbackView;
-                                var v3 = (3 < texCount && textures[3] && (textures[3]["_deviceEpoch"] === undefined || textures[3]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[3]) : fallbackView;
-                                var v4 = (4 < texCount && textures[4] && (textures[4]["_deviceEpoch"] === undefined || textures[4]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[4]) : fallbackView;
-                                var v5 = (5 < texCount && textures[5] && (textures[5]["_deviceEpoch"] === undefined || textures[5]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[5]) : fallbackView;
-                                var v6 = (6 < texCount && textures[6] && (textures[6]["_deviceEpoch"] === undefined || textures[6]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[6]) : fallbackView;
-                                var v7 = (7 < texCount && textures[7] && (textures[7]["_deviceEpoch"] === undefined || textures[7]["_deviceEpoch"] === this.deviceEpoch)) ? this.getTextureView(textures[7]) : fallbackView;
-                                var batchBindGroup = this.device.createBindGroup({
-                                    layout: this.bindGroupLayoutCache['texture_batch'],
-                                    entries: [
-                                        { binding: 0, resource: { buffer: this.uniformBuffer, offset: 0, size: 16 } },
-                                        { binding: 1, resource: sampler },
-                                        { binding: 2, resource: v0 },
-                                        { binding: 3, resource: v1 },
-                                        { binding: 4, resource: v2 },
-                                        { binding: 5, resource: v3 },
-                                        { binding: 6, resource: v4 },
-                                        { binding: 7, resource: v5 },
-                                        { binding: 8, resource: v6 },
-                                        { binding: 9, resource: v7 },
-                                    ]
-                                });
+                                var batchBindGroup = this.getBatchBindGroup(data.textures, data.textureCount, data.smoothing !== false);
                                 renderPassEncoder.setBindGroup(0, batchBindGroup, this._dynamicOffsetScratch);
                                 if (stencil) {
                                     renderPassEncoder.setStencilReference(this.activatedBuffer.stencilHandleCount);
@@ -13294,6 +13574,7 @@ var egret;
             WebGPURenderContext.PROJECTION_UNIFORM_MAX_SLOTS = 64;
             WebGPURenderContext.FILTER_UNIFORM_STRIDE = 256;
             WebGPURenderContext.FILTER_UNIFORM_MAX_SLOTS = 64;
+            WebGPURenderContext.BATCH_BINDGROUP_CACHE_MAX = 256;
             // ===== 混合模式映射 =====
             WebGPURenderContext.blendModesForGPU = null;
             return WebGPURenderContext;
@@ -13371,12 +13652,12 @@ var egret;
                 egret.Matrix.release(invert);
                 this.nestLevel--;
                 if (this.nestLevel === 0) {
-                    // 最大缓存6个渲染缓冲，超出部分直接销毁释放显存（避免调用resize(0,0)向下一帧注入残留指令）
-                    if (web.gpuRenderBufferPool.length > 6) {
-                        for (var i = 6; i < web.gpuRenderBufferPool.length; i++) {
+                    // 最大缓存8个渲染缓冲，超出部分直接销毁释放显存
+                    if (web.gpuRenderBufferPool.length > 8) {
+                        for (var i = 8; i < web.gpuRenderBufferPool.length; i++) {
                             web.gpuRenderBufferPool[i].destroy();
                         }
-                        web.gpuRenderBufferPool.length = 6;
+                        web.gpuRenderBufferPool.length = 8;
                     }
                 }
                 return drawCall;
@@ -13441,8 +13722,8 @@ var egret;
                     if (displayObject.sortableChildren && displayObject.$sortDirty) {
                         displayObject.sortChildren();
                     }
-                    var length_13 = children.length;
-                    for (var i = 0; i < length_13; i++) {
+                    var length_12 = children.length;
+                    for (var i = 0; i < length_12; i++) {
                         var child = children[i];
                         var offsetX2 = void 0;
                         var offsetY2 = void 0;
@@ -14054,17 +14335,33 @@ var egret;
                     node.$texture = null;
                     node.dirtyRender = true;
                 }
+                var existingAtlas = node["$textAtlasEntry"];
+                if (existingAtlas && (existingAtlas.backend !== "webgpu" || existingAtlas.epoch !== buffer.context.deviceEpoch)) {
+                    node["$textAtlasEntry"] = null;
+                    existingAtlas = null;
+                    node.dirtyRender = true;
+                }
                 if (node.$canvasScaleX != canvasScaleX || node.$canvasScaleY != canvasScaleY) {
                     node.$canvasScaleX = canvasScaleX;
                     node.$canvasScaleY = canvasScaleY;
                     node.dirtyRender = true;
                 }
+                var drawBufW = width;
+                var drawBufH = height;
+                if (node.dirtyRender && existingAtlas) {
+                    var allocW = existingAtlas.allocWidth || existingAtlas.width;
+                    var allocH = existingAtlas.allocHeight || existingAtlas.height;
+                    if (Math.ceil(width) <= allocW && Math.ceil(height) <= allocH) {
+                        drawBufW = allocW;
+                        drawBufH = allocH;
+                    }
+                }
                 if (!this.canvasRenderBuffer || !this.canvasRenderBuffer.context) {
                     this.canvasRenderer = new egret.CanvasRenderer();
-                    this.canvasRenderBuffer = new web.CanvasRenderBuffer(width, height);
+                    this.canvasRenderBuffer = new web.CanvasRenderBuffer(drawBufW, drawBufH);
                 }
                 else if (node.dirtyRender) {
-                    this.canvasRenderBuffer.resize(width, height);
+                    this.canvasRenderBuffer.resize(drawBufW, drawBufH);
                 }
                 if (!this.canvasRenderBuffer.context) {
                     return;
@@ -14084,26 +14381,42 @@ var egret;
                 if (node.dirtyRender) {
                     var surface = this.canvasRenderBuffer.surface;
                     this.canvasRenderer.renderText(node, this.canvasRenderBuffer.context);
-                    // 创建或更新GPU纹理
-                    var texture = node.$texture;
-                    if (!texture) {
-                        texture = buffer.context.createTexture(surface);
-                        node.$texture = texture;
+                    var contentW = Math.min(surface.width, Math.ceil(width) || surface.width);
+                    var contentH = Math.min(surface.height, Math.ceil(height) || surface.height);
+                    var atlasEntry = null;
+                    if (!node.$texture) {
+                        atlasEntry = web.DynamicAtlasManager.insertOrUpdateTextWebGPU(buffer.context, surface, node["$textAtlasEntry"], contentW, contentH);
+                    }
+                    if (atlasEntry) {
+                        node["$textAtlasEntry"] = atlasEntry;
+                        node.$textureWidth = atlasEntry.width;
+                        node.$textureHeight = atlasEntry.height;
                     }
                     else {
-                        texture = buffer.context.updateTexture(texture, surface);
-                        node.$texture = texture;
+                        node["$textAtlasEntry"] = null;
+                        // 创建或更新独立GPU纹理
+                        var texture = node.$texture;
+                        if (!texture) {
+                            texture = buffer.context.createTexture(surface);
+                            node.$texture = texture;
+                        }
+                        else {
+                            texture = buffer.context.updateTexture(texture, surface);
+                            node.$texture = texture;
+                        }
+                        node.$textureWidth = surface.width;
+                        node.$textureHeight = surface.height;
                     }
-                    node.$textureWidth = surface.width;
-                    node.$textureHeight = surface.height;
                 }
-                var textureWidth = node.$textureWidth;
-                var textureHeight = node.$textureHeight;
-                // 使用drawImage来渲染文本纹理，让其处理render target的坐标翻转
-                // 创建一个临时BitmapData对象来包装纹理
-                var tempBitmapData = { source: null };
-                tempBitmapData["gpuTexture"] = node.$texture;
-                buffer.context.drawImage(tempBitmapData, 0, 0, textureWidth, textureHeight, 0, 0, textureWidth / canvasScaleX, textureHeight / canvasScaleY, textureWidth, textureHeight, false);
+                var textAtlas = node["$textAtlasEntry"];
+                if (textAtlas && textAtlas.backend === "webgpu" && textAtlas.epoch === buffer.context.deviceEpoch) {
+                    buffer.context.drawTexture(textAtlas.texture, textAtlas.x, textAtlas.y, textAtlas.width, textAtlas.height, 0, 0, textAtlas.width / canvasScaleX, textAtlas.height / canvasScaleY, textAtlas.pageWidth, textAtlas.pageHeight);
+                }
+                else if (node.$texture) {
+                    var textureWidth = node.$textureWidth;
+                    var textureHeight = node.$textureHeight;
+                    buffer.context.drawTexture(node.$texture, 0, 0, textureWidth, textureHeight, 0, 0, textureWidth / canvasScaleX, textureHeight / canvasScaleY, textureWidth, textureHeight);
+                }
                 if (x || y) {
                     if (node.dirtyRender) {
                         this.canvasRenderBuffer.context.setTransform(canvasScaleX, 0, 0, canvasScaleY, 0, 0);
@@ -14167,10 +14480,9 @@ var egret;
                 if (forHitTest) {
                     this.canvasRenderer.renderGraphics(node, this.canvasRenderBuffer.context, true);
                     var texture = buffer.context.createTexture(surface);
-                    // 使用drawImage来渲染Graphics纹理，让其处理render target的坐标翻转
-                    var tempBitmapData = { source: null };
-                    tempBitmapData["gpuTexture"] = texture;
-                    buffer.context.drawImage(tempBitmapData, 0, 0, width, height, 0, 0, width, height, surface.width, surface.height, false);
+                    if (texture) {
+                        buffer.context.drawTexture(texture, 0, 0, width, height, 0, 0, width, height, surface.width, surface.height);
+                    }
                 }
                 else {
                     if (node.dirtyRender) {
@@ -14189,10 +14501,9 @@ var egret;
                     }
                     var textureWidth = node.$textureWidth;
                     var textureHeight = node.$textureHeight;
-                    // 使用drawImage来渲染Graphics纹理，让其处理render target的坐标翻转
-                    var tempBitmapData = { source: null };
-                    tempBitmapData["gpuTexture"] = node.$texture;
-                    buffer.context.drawImage(tempBitmapData, 0, 0, textureWidth, textureHeight, 0, 0, textureWidth / canvasScaleX, textureHeight / canvasScaleY, textureWidth, textureHeight, false);
+                    if (node.$texture) {
+                        buffer.context.drawTexture(node.$texture, 0, 0, textureWidth, textureHeight, 0, 0, textureWidth / canvasScaleX, textureHeight / canvasScaleY, textureWidth, textureHeight);
+                    }
                 }
                 if (node.x || node.y) {
                     if (node.dirtyRender || forHitTest) {

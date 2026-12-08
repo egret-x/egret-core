@@ -411,14 +411,29 @@ namespace egret.web {
         }
 
         /**
-         * 创建一个buffer实例
+         * 创建一个buffer实例（优先按尺寸精确/就近匹配，避免每帧反复销毁重建FBO纹理）
          */
         public static create(width: number, height: number): WebGLRenderBuffer {
-            let buffer = renderBufferPool.pop();
-            // width = Math.min(width, 1024);
-            // height = Math.min(height, 1024);
-            if (buffer) {
-                buffer.resize(width, height);
+            const targetW = Math.ceil(width) || 1;
+            const targetH = Math.ceil(height) || 1;
+            let bestIdx = -1;
+            let bestDiff = Infinity;
+            for (let i = renderBufferPool.length - 1; i >= 0; i--) {
+                const candidate = renderBufferPool[i];
+                if (candidate.width === targetW && candidate.height === targetH) {
+                    bestIdx = i;
+                    break;
+                }
+                const diff = Math.abs(candidate.width * candidate.height - targetW * targetH);
+                if (diff < bestDiff) {
+                    bestDiff = diff;
+                    bestIdx = i;
+                }
+            }
+            let buffer: WebGLRenderBuffer = null;
+            if (bestIdx >= 0) {
+                buffer = renderBufferPool.splice(bestIdx, 1)[0];
+                buffer.resize(targetW, targetH);
                 var matrix = buffer.globalMatrix;
                 matrix.a = 1;
                 matrix.b = 0;
@@ -427,11 +442,12 @@ namespace egret.web {
                 matrix.tx = 0;
                 matrix.ty = 0;
                 buffer.globalAlpha = 1;
+                buffer.globalTintColor = 0xFFFFFF;
                 buffer.$offsetX = 0;
                 buffer.$offsetY = 0;
             }
             else {
-                buffer = new WebGLRenderBuffer(width, height);
+                buffer = new WebGLRenderBuffer(targetW, targetH);
                 buffer.$computeDrawCall = false;
             }
             return buffer;
@@ -441,6 +457,12 @@ namespace egret.web {
          * 回收一个buffer实例
          */
         public static release(buffer: WebGLRenderBuffer): void {
+            if (renderBufferPool.length >= 8) {
+                if (buffer.rootRenderTarget && buffer.rootRenderTarget.dispose) {
+                    buffer.rootRenderTarget.dispose();
+                }
+                return;
+            }
             renderBufferPool.push(buffer);
         }
 

@@ -347,9 +347,26 @@ namespace egret.web {
         // ===== 对象池 =====
 
         public static create(width: number, height: number): WebGPURenderBuffer {
-            let buffer = gpuRenderBufferPool.pop();
-            if (buffer) {
-                buffer.resize(width, height);
+            const targetW = Math.ceil(width) || 1;
+            const targetH = Math.ceil(height) || 1;
+            let bestIdx = -1;
+            let bestDiff = Infinity;
+            for (let i = gpuRenderBufferPool.length - 1; i >= 0; i--) {
+                const candidate = gpuRenderBufferPool[i];
+                if (candidate.width === targetW && candidate.height === targetH) {
+                    bestIdx = i;
+                    break;
+                }
+                const diff = Math.abs(candidate.width * candidate.height - targetW * targetH);
+                if (diff < bestDiff) {
+                    bestDiff = diff;
+                    bestIdx = i;
+                }
+            }
+            let buffer: WebGPURenderBuffer = null;
+            if (bestIdx >= 0) {
+                buffer = gpuRenderBufferPool.splice(bestIdx, 1)[0];
+                buffer.resize(targetW, targetH);
                 var matrix = buffer.globalMatrix;
                 matrix.a = 1;
                 matrix.b = 0;
@@ -365,13 +382,17 @@ namespace egret.web {
                 buffer.resetStencilScissorState();
                 buffer.currentTexture = null;
             } else {
-                buffer = new WebGPURenderBuffer(width, height);
+                buffer = new WebGPURenderBuffer(targetW, targetH);
                 buffer.$computeDrawCall = false;
             }
             return buffer;
         }
 
         public static release(buffer: WebGPURenderBuffer): void {
+            if (gpuRenderBufferPool.length >= 8) {
+                buffer.destroy();
+                return;
+            }
             gpuRenderBufferPool.push(buffer);
         }
     }

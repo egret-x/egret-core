@@ -77,12 +77,12 @@ namespace egret.web {
 
             this.nestLevel--;
             if (this.nestLevel === 0) {
-                // 最大缓存6个渲染缓冲，超出部分直接销毁释放显存（避免调用resize(0,0)向下一帧注入残留指令）
-                if (gpuRenderBufferPool.length > 6) {
-                    for (let i = 6; i < gpuRenderBufferPool.length; i++) {
+                // 最大缓存8个渲染缓冲，超出部分直接销毁释放显存
+                if (gpuRenderBufferPool.length > 8) {
+                    for (let i = 8; i < gpuRenderBufferPool.length; i++) {
                         gpuRenderBufferPool[i].destroy();
                     }
-                    gpuRenderBufferPool.length = 6;
+                    gpuRenderBufferPool.length = 8;
                 }
             }
             return drawCall;
@@ -774,18 +774,34 @@ namespace egret.web {
                 node.$texture = null;
                 node.dirtyRender = true;
             }
+            let existingAtlas: DynamicAtlasEntry = node["$textAtlasEntry"];
+            if (existingAtlas && (existingAtlas.backend !== "webgpu" || existingAtlas.epoch !== buffer.context.deviceEpoch)) {
+                node["$textAtlasEntry"] = null;
+                existingAtlas = null;
+                node.dirtyRender = true;
+            }
             if (node.$canvasScaleX != canvasScaleX || node.$canvasScaleY != canvasScaleY) {
                 node.$canvasScaleX = canvasScaleX;
                 node.$canvasScaleY = canvasScaleY;
                 node.dirtyRender = true;
             }
 
+            let drawBufW = width;
+            let drawBufH = height;
+            if (node.dirtyRender && existingAtlas) {
+                const allocW = existingAtlas.allocWidth || existingAtlas.width;
+                const allocH = existingAtlas.allocHeight || existingAtlas.height;
+                if (Math.ceil(width) <= allocW && Math.ceil(height) <= allocH) {
+                    drawBufW = allocW;
+                    drawBufH = allocH;
+                }
+            }
             if (!this.canvasRenderBuffer || !this.canvasRenderBuffer.context) {
                 this.canvasRenderer = new CanvasRenderer();
-                this.canvasRenderBuffer = new CanvasRenderBuffer(width, height);
+                this.canvasRenderBuffer = new CanvasRenderBuffer(drawBufW, drawBufH);
             }
             else if (node.dirtyRender) {
-                this.canvasRenderBuffer.resize(width, height);
+                this.canvasRenderBuffer.resize(drawBufW, drawBufH);
             }
 
             if (!this.canvasRenderBuffer.context) {
@@ -809,27 +825,40 @@ namespace egret.web {
             if (node.dirtyRender) {
                 let surface = this.canvasRenderBuffer.surface;
                 this.canvasRenderer.renderText(node, this.canvasRenderBuffer.context);
-                // 创建或更新GPU纹理
-                let texture = node.$texture as GPUTexture;
-                if (!texture) {
-                    texture = buffer.context.createTexture(<BitmapData><any>surface);
-                    node.$texture = texture;
-                } else {
-                    texture = buffer.context.updateTexture(texture, <BitmapData><any>surface);
-                    node.$texture = texture;
+                const contentW = Math.min(surface.width, Math.ceil(width) || surface.width);
+                const contentH = Math.min(surface.height, Math.ceil(height) || surface.height);
+                let atlasEntry: DynamicAtlasEntry = null;
+                if (!node.$texture) {
+                    atlasEntry = DynamicAtlasManager.insertOrUpdateTextWebGPU(buffer.context, surface, node["$textAtlasEntry"], contentW, contentH);
                 }
-                node.$textureWidth = surface.width;
-                node.$textureHeight = surface.height;
+                if (atlasEntry) {
+                    node["$textAtlasEntry"] = atlasEntry;
+                    node.$textureWidth = atlasEntry.width;
+                    node.$textureHeight = atlasEntry.height;
+                } else {
+                    node["$textAtlasEntry"] = null;
+                    // 创建或更新独立GPU纹理
+                    let texture = node.$texture as GPUTexture;
+                    if (!texture) {
+                        texture = buffer.context.createTexture(<BitmapData><any>surface);
+                        node.$texture = texture;
+                    } else {
+                        texture = buffer.context.updateTexture(texture, <BitmapData><any>surface);
+                        node.$texture = texture;
+                    }
+                    node.$textureWidth = surface.width;
+                    node.$textureHeight = surface.height;
+                }
             }
 
-             let textureWidth = node.$textureWidth;
-             let textureHeight = node.$textureHeight;
-             
-             // 使用drawImage来渲染文本纹理，让其处理render target的坐标翻转
-             // 创建一个临时BitmapData对象来包装纹理
-             let tempBitmapData = { source: null } as any;
-             tempBitmapData["gpuTexture"] = node.$texture as GPUTexture;
-             buffer.context.drawImage(tempBitmapData, 0, 0, textureWidth, textureHeight, 0, 0, textureWidth / canvasScaleX, textureHeight / canvasScaleY, textureWidth, textureHeight, false);
+            let textAtlas: DynamicAtlasEntry = node["$textAtlasEntry"];
+            if (textAtlas && textAtlas.backend === "webgpu" && textAtlas.epoch === buffer.context.deviceEpoch) {
+                buffer.context.drawTexture(textAtlas.texture, textAtlas.x, textAtlas.y, textAtlas.width, textAtlas.height, 0, 0, textAtlas.width / canvasScaleX, textAtlas.height / canvasScaleY, textAtlas.pageWidth, textAtlas.pageHeight);
+            } else if (node.$texture) {
+                let textureWidth = node.$textureWidth;
+                let textureHeight = node.$textureHeight;
+                buffer.context.drawTexture(node.$texture as GPUTexture, 0, 0, textureWidth, textureHeight, 0, 0, textureWidth / canvasScaleX, textureHeight / canvasScaleY, textureWidth, textureHeight);
+            }
 
              if (x || y) {
                  if (node.dirtyRender) {
@@ -897,11 +926,9 @@ namespace egret.web {
              if (forHitTest) {
                  this.canvasRenderer.renderGraphics(node, this.canvasRenderBuffer.context, true);
                  let texture = buffer.context.createTexture(<BitmapData><any>surface);
-                 
-                 // 使用drawImage来渲染Graphics纹理，让其处理render target的坐标翻转
-                 let tempBitmapData = { source: null } as any;
-                 tempBitmapData["gpuTexture"] = texture;
-                 buffer.context.drawImage(tempBitmapData, 0, 0, width, height, 0, 0, width, height, surface.width, surface.height, false);
+                 if (texture) {
+                     buffer.context.drawTexture(texture, 0, 0, width, height, 0, 0, width, height, surface.width, surface.height);
+                 }
              } else {
                  if (node.dirtyRender) {
                      this.canvasRenderer.renderGraphics(node, this.canvasRenderBuffer.context);
@@ -918,11 +945,9 @@ namespace egret.web {
                  }
                  let textureWidth = node.$textureWidth;
                  let textureHeight = node.$textureHeight;
-                 
-                 // 使用drawImage来渲染Graphics纹理，让其处理render target的坐标翻转
-                 let tempBitmapData = { source: null } as any;
-                 tempBitmapData["gpuTexture"] = node.$texture as GPUTexture;
-                 buffer.context.drawImage(tempBitmapData, 0, 0, textureWidth, textureHeight, 0, 0, textureWidth / canvasScaleX, textureHeight / canvasScaleY, textureWidth, textureHeight, false);
+                 if (node.$texture) {
+                     buffer.context.drawTexture(node.$texture as GPUTexture, 0, 0, textureWidth, textureHeight, 0, 0, textureWidth / canvasScaleX, textureHeight / canvasScaleY, textureWidth, textureHeight);
+                 }
              }
 
             if (node.x || node.y) {

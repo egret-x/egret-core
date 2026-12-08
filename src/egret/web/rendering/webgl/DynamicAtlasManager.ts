@@ -35,6 +35,8 @@ namespace egret.web {
         y: number;
         width: number;
         height: number;
+        allocWidth?: number;
+        allocHeight?: number;
         pageWidth: number;
         pageHeight: number;
         epoch: number;
@@ -300,6 +302,155 @@ namespace egret.web {
             image["$dynamicAtlasEntry"] = entry;
             this.releaseSourceIfNeeded(image);
             return entry;
+        }
+
+        /**
+         * WebGL / WebGL2：将小尺寸文本 Canvas 合入动态图集（同尺寸或缩小支持原位覆盖更新，超限时返回 null 回退独立纹理）
+         */
+        public static insertOrUpdateTextWebGL(ctx: WebGLRenderContext, surface: HTMLCanvasElement, existingEntry: DynamicAtlasEntry, contentWidth: number, contentHeight: number): DynamicAtlasEntry {
+            if (!this.enabled || !ctx || !ctx.context || !surface) return null;
+            if (contentWidth <= 0 || contentHeight <= 0 || surface.width <= 0 || surface.height <= 0) return null;
+            if (surface.width > this.maxFrameSize || surface.height > this.maxFrameSize) return null;
+
+            const epoch = ctx.glID;
+            if (this._glEpoch !== epoch) {
+                this._glPages.length = 0;
+                this._glEpoch = epoch;
+            }
+
+            const gl: any = ctx.context;
+            if (existingEntry && existingEntry.backend === "webgl" && existingEntry.epoch === epoch) {
+                const allocW = existingEntry.allocWidth || existingEntry.width;
+                const allocH = existingEntry.allocHeight || existingEntry.height;
+                if (surface.width <= allocW && surface.height <= allocH) {
+                    gl.bindTexture(gl.TEXTURE_2D, existingEntry.texture);
+                    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
+                    gl.texSubImage2D(gl.TEXTURE_2D, 0, existingEntry.x, existingEntry.y, gl.RGBA, gl.UNSIGNED_BYTE, surface);
+                    existingEntry.width = contentWidth;
+                    existingEntry.height = contentHeight;
+                    return existingEntry;
+                }
+                // 文本变大超出原槽位，回退到独立纹理避免泄漏动态图集空间
+                return null;
+            }
+
+            const size = Math.min(this.pageSize, ctx.$maxTextureSize || 2048);
+            const slot = this.allocateSlot(this._glPages, surface.width, surface.height, () => {
+                const tex = gl.createTexture();
+                if (!tex) return null;
+                tex[glContext] = gl;
+                tex[UNPACK_PREMULTIPLY_ALPHA_WEBGL] = true;
+                tex["smoothing"] = true;
+                gl.bindTexture(gl.TEXTURE_2D, tex);
+                gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                return {
+                    texture: tex,
+                    width: size,
+                    height: size,
+                    cursorX: 0,
+                    cursorY: 0,
+                    rowHeight: 0,
+                    spriteCount: 0
+                };
+            });
+            if (!slot) return null;
+
+            gl.bindTexture(gl.TEXTURE_2D, slot.page.texture);
+            gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, slot.x, slot.y, gl.RGBA, gl.UNSIGNED_BYTE, surface);
+            return {
+                texture: slot.page.texture,
+                x: slot.x,
+                y: slot.y,
+                width: contentWidth,
+                height: contentHeight,
+                allocWidth: surface.width,
+                allocHeight: surface.height,
+                pageWidth: slot.page.width,
+                pageHeight: slot.page.height,
+                epoch: epoch,
+                backend: "webgl"
+            };
+        }
+
+        /**
+         * WebGPU：将小尺寸文本 Canvas 合入动态图集（同尺寸或缩小支持原位覆盖更新，超限时返回 null 回退独立纹理）
+         */
+        public static insertOrUpdateTextWebGPU(ctx: WebGPURenderContext, surface: HTMLCanvasElement, existingEntry: DynamicAtlasEntry, contentWidth: number, contentHeight: number): DynamicAtlasEntry {
+            if (!this.enabled || !ctx || !ctx.device || !surface) return null;
+            if (contentWidth <= 0 || contentHeight <= 0 || surface.width <= 0 || surface.height <= 0) return null;
+            if (surface.width > this.maxFrameSize || surface.height > this.maxFrameSize) return null;
+
+            const epoch = ctx.deviceEpoch;
+            if (this._gpuEpoch !== epoch) {
+                this._gpuPages.length = 0;
+                this._gpuEpoch = epoch;
+            }
+
+            const device = ctx.device;
+            if (existingEntry && existingEntry.backend === "webgpu" && existingEntry.epoch === epoch) {
+                const allocW = existingEntry.allocWidth || existingEntry.width;
+                const allocH = existingEntry.allocHeight || existingEntry.height;
+                if (surface.width <= allocW && surface.height <= allocH) {
+                    device.queue.copyExternalImageToTexture(
+                        { source: surface as any },
+                        { texture: existingEntry.texture, origin: { x: existingEntry.x, y: existingEntry.y }, premultipliedAlpha: true },
+                        { width: surface.width, height: surface.height }
+                    );
+                    existingEntry.width = contentWidth;
+                    existingEntry.height = contentHeight;
+                    return existingEntry;
+                }
+                return null;
+            }
+
+            const size = Math.min(this.pageSize, ctx.$maxTextureSize || 2048);
+            const slot = this.allocateSlot(this._gpuPages, surface.width, surface.height, () => {
+                const tex = device.createTexture({
+                    size: { width: size, height: size },
+                    format: ctx.preferredFormat,
+                    usage: GPUTextureUsage.TEXTURE_BINDING |
+                        GPUTextureUsage.COPY_DST |
+                        GPUTextureUsage.RENDER_ATTACHMENT,
+                });
+                tex[UNPACK_PREMULTIPLY_ALPHA_WEBGL] = true;
+                tex["_deviceEpoch"] = epoch;
+                tex["smoothing"] = true;
+                return {
+                    texture: tex,
+                    width: size,
+                    height: size,
+                    cursorX: 0,
+                    cursorY: 0,
+                    rowHeight: 0,
+                    spriteCount: 0
+                };
+            });
+            if (!slot) return null;
+
+            device.queue.copyExternalImageToTexture(
+                { source: surface as any },
+                { texture: slot.page.texture, origin: { x: slot.x, y: slot.y }, premultipliedAlpha: true },
+                { width: surface.width, height: surface.height }
+            );
+            return {
+                texture: slot.page.texture,
+                x: slot.x,
+                y: slot.y,
+                width: contentWidth,
+                height: contentHeight,
+                allocWidth: surface.width,
+                allocHeight: surface.height,
+                pageWidth: slot.page.width,
+                pageHeight: slot.page.height,
+                epoch: epoch,
+                backend: "webgpu"
+            };
         }
 
         /**
