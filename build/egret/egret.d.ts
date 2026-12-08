@@ -5143,10 +5143,82 @@ declare namespace egret {
     };
 }
 declare namespace egret {
+    /**
+     * Target GPU texture format selected for KTX2 / Basis Universal transcoding
+     */
+    interface KTX2TargetFormat {
+        /** Logical name, e.g. 'astc', 'bc7', 'etc2', 'bc3', 'bc1', 'pvrtc', 'etc1', 'rgba32' */
+        name: string;
+        /** WebGL/OpenGL compressed internalFormat, or 0 for uncompressed RGBA32 */
+        glInternalFormat: number;
+        /** Basis Universal transcoder_texture_format enum value */
+        basisFormat: number;
+    }
+    /**
+     * Result returned by a KTX2 transcoder
+     */
+    interface KTX2TranscodeResult {
+        width: number;
+        height: number;
+        /** WebGL/OpenGL compressed internalFormat, or 0 if data is uncompressed RGBA32 */
+        glInternalFormat: number;
+        /** Transcoded level-0 GPU compressed blocks or RGBA8 pixel bytes */
+        data: Uint8Array;
+    }
+    /**
+     * Pluggable KTX2 / BasisU transcoder interface
+     */
+    interface IKTX2Transcoder {
+        transcode(arrayBuffer: ArrayBuffer, targetFormat?: KTX2TargetFormat): Promise<KTX2TranscodeResult>;
+    }
+    /**
+     * Pluggable Zstandard level decompressor for KTX2 supercompressionScheme === 2
+     */
+    type KTX2ZstdDecompressor = (data: Uint8Array, uncompressedByteLength: number) => Promise<Uint8Array> | Uint8Array;
+    /**
+     * Manager for KTX2 Basis Universal (ETC1S/UASTC) transcoding and Zstd supercompression.
+     * Supports pluggable custom transcoders as well as built-in Khronos basis_transcoder.js integration.
+     */
+    class KTX2Transcoder {
+        private static _transcoder;
+        private static _zstdDecompressor;
+        /**
+         * Register a custom KTX2 / BasisU transcoder
+         */
+        static setTranscoder(transcoder: IKTX2Transcoder): void;
+        /**
+         * Register a Zstd decompressor (e.g., fzstd.decompress or zstddec) for KTX2 supercompressionScheme === 2
+         */
+        static setZstdDecompressor(fn: KTX2ZstdDecompressor): void;
+        static hasTranscoder(): boolean;
+        static hasZstdDecompressor(): boolean;
+        /**
+         * Select the optimal target GPU texture format based on current hardware capabilities.
+         * Priority: ASTC 4x4 > BC7 > ETC2 > BC3/BC1 > PVRTC > ETC1 > RGBA32 fallback.
+         */
+        static selectTargetFormat(hasAlpha?: boolean, width?: number, height?: number): KTX2TargetFormat;
+        /**
+         * Built-in adapter for the official Khronos basis_transcoder.js (BASIS factory or initialized module).
+         * Usage: egret.KTX2Transcoder.useBasisTranscoder(BASIS);
+         */
+        static useBasisTranscoder(basisModuleOrFactory: any, wasmOptions?: any): void;
+        /**
+         * Transcode a KTX2 ArrayBuffer using the registered transcoder
+         */
+        static transcode(arrayBuffer: ArrayBuffer, targetFormat?: KTX2TargetFormat): Promise<KTX2TranscodeResult>;
+        /**
+         * Decompress a Zstd-supercompressed KTX2 mip level
+         */
+        static decompressZstd(data: Uint8Array, uncompressedByteLength: number): Promise<Uint8Array>;
+        /**
+         * Convert a KTX2TranscodeResult (either GPU compressed blocks or RGBA32 fallback) into a renderable BitmapData
+         */
+        static createBitmapDataFromResult(result: KTX2TranscodeResult, sourceBuffer?: ArrayBuffer): egret.BitmapData;
+    }
     /** !!!!!!!!inspired by Babylon.js!!!!!!!!!!!!!
      * for description see https://www.khronos.org/opengles/sdk/tools/KTX/
      * for file layout see https://www.khronos.org/opengles/sdk/tools/KTX/file_format_spec/
-     * Current families are astc, dxt, pvrtc, etc2, & etc1.
+     * Current families are astc, dxt/bc, pvrtc, etc2, & etc1. Supports KTX1 and KTX2 (raw, Zstd, BasisU).
      * @returns The extension selected.
      */
     class KTXContainer {
@@ -5213,15 +5285,44 @@ declare namespace egret {
          */
         isInvalid: boolean;
         /**
-         * Creates a new KhronosTextureContainer
-         * @param arrayBuffer contents of the KTX container file
+         * Whether the parsed container is KTX2 format
+         */
+        isKTX2: boolean;
+        /**
+         * Vulkan VkFormat from KTX2 header (0 indicates BasisU ETC1S/UASTC)
+         */
+        vkFormat: number;
+        /**
+         * KTX2 supercompression scheme (0=None, 1=BasisLZ, 2=Zstandard)
+         */
+        supercompressionScheme: number;
+        /**
+         * True when this KTX2 requires async transcoding (BasisU) or Zstd decompression before GPU upload
+         */
+        needsTranscode: boolean;
+        private _ktx2Levels;
+        /**
+         * Map Vulkan VkFormat (used in KTX2) to WebGL/OpenGL compressed internalFormat
+         */
+        private static vkFormatToGLInternalFormat;
+        /**
+         * Creates a new KhronosTextureContainer (supports KTX1 and KTX2)
+         * @param arrayBuffer contents of the KTX/KTX2 container file
          * @param facesExpected should be either 1 or 6, based whether a cube texture or or
          * @param threeDExpected provision for indicating that data should be a 3D texture, not implemented
          * @param textureArrayExpected provision for indicating that data should be a texture array, not implemented
          */
         constructor(/** contents of the KTX container file */ arrayBuffer: any, facesExpected: number, threeDExpected?: boolean, textureArrayExpected?: boolean);
+        private _parseKTX2;
         /**
-         * Uploads KTX content to a Babylon Texture.
+         * Get raw compressed bytes and expected uncompressed length for a KTX2 mip level (used for Zstd decompression)
+         */
+        getKTX2LevelInfo(level?: number): {
+            data: Uint8Array;
+            uncompressedByteLength: number;
+        };
+        /**
+         * Uploads KTX content to a BitmapData.
          * It is assumed that the texture has already been created & is currently bound
          * @hidden
          */

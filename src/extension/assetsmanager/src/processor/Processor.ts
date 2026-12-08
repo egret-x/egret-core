@@ -170,22 +170,45 @@ module RES.processor {
                     console.error('ktx:' + resource.root + resource.url + ' is invalid');
                     return null;
                 }
-                //
+
+                const finalizeTexture = (bitmapData: egret.BitmapData) => {
+                    bitmapData.debugCompressedTextureURL = resource.root + resource.url;
+                    const texture = new egret.Texture();
+                    texture._setBitmapData(bitmapData);
+                    const r = host.resourceConfig.getResource(resource.name);
+                    if (r && r.scale9grid) {
+                        const list: Array<string> = r.scale9grid.split(",");
+                        texture["scale9Grid"] = new egret.Rectangle(parseInt(list[0]), parseInt(list[1]), parseInt(list[2]), parseInt(list[3]));
+                    }
+                    host.save(resource as ResourceInfo, texture);
+                    return texture;
+                };
+
+                if (ktx.needsTranscode) {
+                    // Zstd supercompressed KTX2 with known GPU vkFormat
+                    if (ktx.vkFormat !== 0 && ktx.supercompressionScheme === 2 && egret.KTX2Transcoder.hasZstdDecompressor()) {
+                        const levelInfo = ktx.getKTX2LevelInfo(0);
+                        return egret.KTX2Transcoder.decompressZstd(levelInfo.data, levelInfo.uncompressedByteLength).then((rawBytes) => {
+                            const bitmapData = egret.KTX2Transcoder.createBitmapDataFromResult({
+                                width: ktx.pixelWidth,
+                                height: ktx.pixelHeight,
+                                glInternalFormat: ktx.glInternalFormat,
+                                data: rawBytes
+                            }, data);
+                            return finalizeTexture(bitmapData);
+                        });
+                    }
+                    // Basis Universal (ETC1S/UASTC) or general KTX2 transcoding
+                    return egret.KTX2Transcoder.transcode(data).then((result) => {
+                        const bitmapData = egret.KTX2Transcoder.createBitmapDataFromResult(result, data);
+                        return finalizeTexture(bitmapData);
+                    });
+                }
+
                 const bitmapData = new egret.BitmapData(data);
-                bitmapData.debugCompressedTextureURL = resource.root + resource.url;
                 bitmapData.format = 'ktx';
                 ktx.uploadLevels(bitmapData, false);
-                //
-                const texture = new egret.Texture();
-                texture._setBitmapData(<egret.BitmapData>bitmapData);
-                const r = host.resourceConfig.getResource(resource.name);
-                if (r && r.scale9grid) {
-                    const list: Array<string> = r.scale9grid.split(",");
-                    texture["scale9Grid"] = new egret.Rectangle(parseInt(list[0]), parseInt(list[1]), parseInt(list[2]), parseInt(list[3]));
-                }
-                //
-                host.save(resource as ResourceInfo, texture);
-                return texture;
+                return finalizeTexture(bitmapData);
             }, function (e) {
                 host.remove(resource);
                 throw e;
@@ -692,9 +715,13 @@ module RES.processor {
         "mergeJson": MergeJSONProcessor,
         "legacyResourceConfig": LegacyResourceConfigProcessor,
         "ktx": KTXTextureProcessor,
+        "ktx2": KTXTextureProcessor,
         "etc1.ktx": ETC1KTXProcessor,
+        "etc2.ktx": KTXTextureProcessor,
         "pvrtc.ktx": KTXTextureProcessor,
         "astc.ktx": KTXTextureProcessor,
+        "s3tc.ktx": KTXTextureProcessor,
+        "bptc.ktx": KTXTextureProcessor,
         "ttf": TTFProcessor
         // "zip": ZipProcessor
     }

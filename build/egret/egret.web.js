@@ -6439,6 +6439,9 @@ var egret;
                  */
                 this.$beforeRender = function () {
                     var gl = this.context;
+                    if (this.isWebGL2 && gl.bindVertexArray) {
+                        gl.bindVertexArray(null);
+                    }
                     gl.bindBuffer(gl.ARRAY_BUFFER, this.vertexBuffer);
                     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.indexBuffer);
                     gl.disable(gl.DEPTH_TEST);
@@ -6525,6 +6528,7 @@ var egret;
              */
             WebGLRenderContext.prototype.uploadVerticesArray = function (array) {
                 var gl = this.context;
+                gl.bindBuffer(gl.ARRAY_BUFFER, this.vertexBuffer);
                 var byteLength = array.byteLength || (array.length * 4);
                 if (!this.vertexBufferAllocated || byteLength > this.vertexBufferByteLength) {
                     var allocSize = Math.max(byteLength, 2048 * 4 * 6 * 4);
@@ -6539,6 +6543,7 @@ var egret;
              */
             WebGLRenderContext.prototype.uploadIndicesArray = function (array) {
                 var gl = this.context;
+                gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.indexBuffer);
                 gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, array, gl.STATIC_DRAW);
                 this.bindIndices = true;
             };
@@ -6704,7 +6709,15 @@ var egret;
                 this.vertexBufferAllocated = false;
                 this.vertexBufferByteLength = 0;
                 this.bindIndices = false;
+                this.currentProgram = null;
                 this.initWebGL();
+                var gl = this.context;
+                if (gl) {
+                    this.vertexBuffer = gl.createBuffer();
+                    this.indexBuffer = gl.createBuffer();
+                    gl.bindBuffer(gl.ARRAY_BUFFER, this.vertexBuffer);
+                    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.indexBuffer);
+                }
                 this.contextLost = false;
             };
             WebGLRenderContext.prototype.getWebGLContext = function () {
@@ -7326,27 +7339,47 @@ var egret;
             WebGLRenderContext.prototype.activeProgram = function (gl, program) {
                 if (egret.pro.egret2dDriveMode || program != this.currentProgram) {
                     gl.useProgram(program.id);
-                    // 目前所有attribute buffer的绑定方法都是一致的
-                    var attribute = program.attributes;
-                    for (var key in attribute) {
-                        if (key === "aVertexPosition") {
-                            gl.vertexAttribPointer(attribute["aVertexPosition"].location, 2, gl.FLOAT, false, 6 * 4, 0);
-                            gl.enableVertexAttribArray(attribute["aVertexPosition"].location);
+                    var gl2 = gl;
+                    if (this.isWebGL2 && gl2.createVertexArray) {
+                        var progAny = program;
+                        if (!progAny._vao || progAny._vaoGlID !== this.glID) {
+                            var vao = gl2.createVertexArray();
+                            gl2.bindVertexArray(vao);
+                            gl.bindBuffer(gl.ARRAY_BUFFER, this.vertexBuffer);
+                            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.indexBuffer);
+                            this.bindProgramAttributes(gl, program);
+                            progAny._vao = vao;
+                            progAny._vaoGlID = this.glID;
                         }
-                        else if (key === "aTextureCoord") {
-                            gl.vertexAttribPointer(attribute["aTextureCoord"].location, 2, gl.FLOAT, false, 6 * 4, 2 * 4);
-                            gl.enableVertexAttribArray(attribute["aTextureCoord"].location);
-                        }
-                        else if (key === "aColor") {
-                            gl.vertexAttribPointer(attribute["aColor"].location, 4, gl.UNSIGNED_BYTE, true, 6 * 4, 4 * 4);
-                            gl.enableVertexAttribArray(attribute["aColor"].location);
-                        }
-                        else if (key === "aTexIndex") {
-                            gl.vertexAttribPointer(attribute["aTexIndex"].location, 1, gl.FLOAT, false, 6 * 4, 5 * 4);
-                            gl.enableVertexAttribArray(attribute["aTexIndex"].location);
+                        else {
+                            gl2.bindVertexArray(progAny._vao);
                         }
                     }
+                    else {
+                        this.bindProgramAttributes(gl, program);
+                    }
                     this.currentProgram = program;
+                }
+            };
+            WebGLRenderContext.prototype.bindProgramAttributes = function (gl, program) {
+                var attribute = program.attributes;
+                for (var key in attribute) {
+                    if (key === "aVertexPosition") {
+                        gl.vertexAttribPointer(attribute["aVertexPosition"].location, 2, gl.FLOAT, false, 6 * 4, 0);
+                        gl.enableVertexAttribArray(attribute["aVertexPosition"].location);
+                    }
+                    else if (key === "aTextureCoord") {
+                        gl.vertexAttribPointer(attribute["aTextureCoord"].location, 2, gl.FLOAT, false, 6 * 4, 2 * 4);
+                        gl.enableVertexAttribArray(attribute["aTextureCoord"].location);
+                    }
+                    else if (key === "aColor") {
+                        gl.vertexAttribPointer(attribute["aColor"].location, 4, gl.UNSIGNED_BYTE, true, 6 * 4, 4 * 4);
+                        gl.enableVertexAttribArray(attribute["aColor"].location);
+                    }
+                    else if (key === "aTexIndex") {
+                        gl.vertexAttribPointer(attribute["aTexIndex"].location, 1, gl.FLOAT, false, 6 * 4, 5 * 4);
+                        gl.enableVertexAttribArray(attribute["aTexIndex"].location);
+                    }
                 }
             };
             WebGLRenderContext.prototype.syncUniforms = function (program, filter, textureWidth, textureHeight) {

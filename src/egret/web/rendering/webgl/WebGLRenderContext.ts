@@ -166,6 +166,7 @@ namespace egret.web {
          */
         private uploadVerticesArray(array: any): void {
             let gl: any = this.context;
+            gl.bindBuffer(gl.ARRAY_BUFFER, this.vertexBuffer);
             const byteLength = array.byteLength || (array.length * 4);
             if (!this.vertexBufferAllocated || byteLength > this.vertexBufferByteLength) {
                 const allocSize = Math.max(byteLength, 2048 * 4 * 6 * 4);
@@ -181,6 +182,7 @@ namespace egret.web {
          */
         private uploadIndicesArray(array: any): void {
             let gl: any = this.context;
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.indexBuffer);
             gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, array, gl.STATIC_DRAW);
             this.bindIndices = true;
         }
@@ -416,7 +418,15 @@ namespace egret.web {
             this.vertexBufferAllocated = false;
             this.vertexBufferByteLength = 0;
             this.bindIndices = false;
+            this.currentProgram = null;
             this.initWebGL();
+            let gl = this.context;
+            if (gl) {
+                this.vertexBuffer = gl.createBuffer();
+                this.indexBuffer = gl.createBuffer();
+                gl.bindBuffer(gl.ARRAY_BUFFER, this.vertexBuffer);
+                gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.indexBuffer);
+            }
             this.contextLost = false;
         }
 
@@ -1126,26 +1136,44 @@ namespace egret.web {
             if (egret.pro.egret2dDriveMode || program != this.currentProgram) {
                 gl.useProgram(program.id);
 
-                // 目前所有attribute buffer的绑定方法都是一致的
-                let attribute = program.attributes;
-
-                for (let key in attribute) {
-                    if (key === "aVertexPosition") {
-                        gl.vertexAttribPointer(attribute["aVertexPosition"].location, 2, gl.FLOAT, false, 6 * 4, 0);
-                        gl.enableVertexAttribArray(attribute["aVertexPosition"].location);
-                    } else if (key === "aTextureCoord") {
-                        gl.vertexAttribPointer(attribute["aTextureCoord"].location, 2, gl.FLOAT, false, 6 * 4, 2 * 4);
-                        gl.enableVertexAttribArray(attribute["aTextureCoord"].location);
-                    } else if (key === "aColor") {
-                        gl.vertexAttribPointer(attribute["aColor"].location, 4, gl.UNSIGNED_BYTE, true, 6 * 4, 4 * 4);
-                        gl.enableVertexAttribArray(attribute["aColor"].location);
-                    } else if (key === "aTexIndex") {
-                        gl.vertexAttribPointer(attribute["aTexIndex"].location, 1, gl.FLOAT, false, 6 * 4, 5 * 4);
-                        gl.enableVertexAttribArray(attribute["aTexIndex"].location);
+                const gl2: any = gl;
+                if (this.isWebGL2 && gl2.createVertexArray) {
+                    const progAny: any = program;
+                    if (!progAny._vao || progAny._vaoGlID !== this.glID) {
+                        const vao = gl2.createVertexArray();
+                        gl2.bindVertexArray(vao);
+                        gl.bindBuffer(gl.ARRAY_BUFFER, this.vertexBuffer);
+                        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.indexBuffer);
+                        this.bindProgramAttributes(gl, program);
+                        progAny._vao = vao;
+                        progAny._vaoGlID = this.glID;
+                    } else {
+                        gl2.bindVertexArray(progAny._vao);
                     }
+                } else {
+                    this.bindProgramAttributes(gl, program);
                 }
 
                 this.currentProgram = program;
+            }
+        }
+
+        private bindProgramAttributes(gl: WebGLRenderingContext, program: EgretWebGLProgram): void {
+            let attribute = program.attributes;
+            for (let key in attribute) {
+                if (key === "aVertexPosition") {
+                    gl.vertexAttribPointer(attribute["aVertexPosition"].location, 2, gl.FLOAT, false, 6 * 4, 0);
+                    gl.enableVertexAttribArray(attribute["aVertexPosition"].location);
+                } else if (key === "aTextureCoord") {
+                    gl.vertexAttribPointer(attribute["aTextureCoord"].location, 2, gl.FLOAT, false, 6 * 4, 2 * 4);
+                    gl.enableVertexAttribArray(attribute["aTextureCoord"].location);
+                } else if (key === "aColor") {
+                    gl.vertexAttribPointer(attribute["aColor"].location, 4, gl.UNSIGNED_BYTE, true, 6 * 4, 4 * 4);
+                    gl.enableVertexAttribArray(attribute["aColor"].location);
+                } else if (key === "aTexIndex") {
+                    gl.vertexAttribPointer(attribute["aTexIndex"].location, 1, gl.FLOAT, false, 6 * 4, 5 * 4);
+                    gl.enableVertexAttribArray(attribute["aTexIndex"].location);
+                }
             }
         }
 
@@ -1434,6 +1462,9 @@ namespace egret.web {
          */
         public $beforeRender = function () {
             var gl = this.context;
+            if (this.isWebGL2 && gl.bindVertexArray) {
+                gl.bindVertexArray(null);
+            }
             gl.bindBuffer(gl.ARRAY_BUFFER, this.vertexBuffer);
             gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.indexBuffer);
             gl.disable(gl.DEPTH_TEST);

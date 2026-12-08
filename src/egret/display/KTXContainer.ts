@@ -29,10 +29,234 @@
 
 namespace egret {
 
+    /**
+     * Target GPU texture format selected for KTX2 / Basis Universal transcoding
+     */
+    export interface KTX2TargetFormat {
+        /** Logical name, e.g. 'astc', 'bc7', 'etc2', 'bc3', 'bc1', 'pvrtc', 'etc1', 'rgba32' */
+        name: string;
+        /** WebGL/OpenGL compressed internalFormat, or 0 for uncompressed RGBA32 */
+        glInternalFormat: number;
+        /** Basis Universal transcoder_texture_format enum value */
+        basisFormat: number;
+    }
+
+    /**
+     * Result returned by a KTX2 transcoder
+     */
+    export interface KTX2TranscodeResult {
+        width: number;
+        height: number;
+        /** WebGL/OpenGL compressed internalFormat, or 0 if data is uncompressed RGBA32 */
+        glInternalFormat: number;
+        /** Transcoded level-0 GPU compressed blocks or RGBA8 pixel bytes */
+        data: Uint8Array;
+    }
+
+    /**
+     * Pluggable KTX2 / BasisU transcoder interface
+     */
+    export interface IKTX2Transcoder {
+        transcode(arrayBuffer: ArrayBuffer, targetFormat?: KTX2TargetFormat): Promise<KTX2TranscodeResult>;
+    }
+
+    /**
+     * Pluggable Zstandard level decompressor for KTX2 supercompressionScheme === 2
+     */
+    export type KTX2ZstdDecompressor = (data: Uint8Array, uncompressedByteLength: number) => Promise<Uint8Array> | Uint8Array;
+
+    /**
+     * Manager for KTX2 Basis Universal (ETC1S/UASTC) transcoding and Zstd supercompression.
+     * Supports pluggable custom transcoders as well as built-in Khronos basis_transcoder.js integration.
+     */
+    export class KTX2Transcoder {
+        private static _transcoder: IKTX2Transcoder = null;
+        private static _zstdDecompressor: KTX2ZstdDecompressor = null;
+
+        /**
+         * Register a custom KTX2 / BasisU transcoder
+         */
+        public static setTranscoder(transcoder: IKTX2Transcoder): void {
+            this._transcoder = transcoder;
+        }
+
+        /**
+         * Register a Zstd decompressor (e.g., fzstd.decompress or zstddec) for KTX2 supercompressionScheme === 2
+         */
+        public static setZstdDecompressor(fn: KTX2ZstdDecompressor): void {
+            this._zstdDecompressor = fn;
+        }
+
+        public static hasTranscoder(): boolean {
+            return !!this._transcoder;
+        }
+
+        public static hasZstdDecompressor(): boolean {
+            return !!this._zstdDecompressor;
+        }
+
+        /**
+         * Select the optimal target GPU texture format based on current hardware capabilities.
+         * Priority: ASTC 4x4 > BC7 > ETC2 > BC3/BC1 > PVRTC > ETC1 > RGBA32 fallback.
+         */
+        public static selectTargetFormat(hasAlpha: boolean = true, width: number = 0, height: number = 0): KTX2TargetFormat {
+            const caps = egret.Capabilities.supportedCompressedTexture || {} as SupportedCompressedTexture;
+            if (caps.astc) {
+                return { name: "astc", glInternalFormat: 0x93B0, basisFormat: 10 }; // cTFASTC_4x4_RGBA
+            }
+            if (caps.bptc) {
+                return { name: "bc7", glInternalFormat: 0x8E8C, basisFormat: 6 }; // cTFBC7_RGBA
+            }
+            if (caps.etc2) {
+                return { name: "etc2", glInternalFormat: 0x9278, basisFormat: 1 }; // cTFETC2_RGBA
+            }
+            if (caps.s3tc) {
+                if (hasAlpha) {
+                    return { name: "bc3", glInternalFormat: 0x83F3, basisFormat: 3 }; // cTFBC3_RGBA
+                }
+                return { name: "bc1", glInternalFormat: 0x83F0, basisFormat: 2 }; // cTFBC1_RGB
+            }
+            if (caps.pvrtc) {
+                const isPotSquare = width > 0 && width === height && (width & (width - 1)) === 0;
+                if (isPotSquare) {
+                    if (hasAlpha) {
+                        return { name: "pvrtc", glInternalFormat: 0x8C02, basisFormat: 9 }; // cTFPVRTC1_4_RGBA
+                    }
+                    return { name: "pvrtc", glInternalFormat: 0x8C00, basisFormat: 8 }; // cTFPVRTC1_4_RGB
+                }
+            }
+            if (caps.etc1 && !hasAlpha) {
+                return { name: "etc1", glInternalFormat: 0x8D64, basisFormat: 0 }; // cTFETC1_RGB
+            }
+            return { name: "rgba32", glInternalFormat: 0, basisFormat: 13 }; // cTFRGBA32
+        }
+
+        /**
+         * Built-in adapter for the official Khronos basis_transcoder.js (BASIS factory or initialized module).
+         * Usage: egret.KTX2Transcoder.useBasisTranscoder(BASIS);
+         */
+        public static useBasisTranscoder(basisModuleOrFactory: any, wasmOptions?: any): void {
+            let modulePromise: Promise<any> = null;
+            const getModule = (): Promise<any> => {
+                if (!modulePromise) {
+                    if (typeof basisModuleOrFactory === "function") {
+                        modulePromise = Promise.resolve(basisModuleOrFactory(wasmOptions)).then((mod: any) => {
+                            if (mod && typeof mod.initializeBasis === "function") {
+                                mod.initializeBasis();
+                            }
+                            return mod;
+                        });
+                    } else {
+                        if (basisModuleOrFactory && typeof basisModuleOrFactory.initializeBasis === "function") {
+                            basisModuleOrFactory.initializeBasis();
+                        }
+                        modulePromise = Promise.resolve(basisModuleOrFactory);
+                    }
+                }
+                return modulePromise;
+            };
+
+            this.setTranscoder({
+                transcode(arrayBuffer: ArrayBuffer, targetFormat?: KTX2TargetFormat): Promise<KTX2TranscodeResult> {
+                    return getModule().then((basisModule: any) => {
+                        if (!basisModule || !basisModule.KTX2File) {
+                            throw new Error("Invalid BasisU module: KTX2File constructor not found.");
+                        }
+                        const ktx2File = new basisModule.KTX2File(new Uint8Array(arrayBuffer));
+                        try {
+                            if (!ktx2File.isValid()) {
+                                throw new Error("KTX2File is invalid.");
+                            }
+                            const width: number = ktx2File.getWidth();
+                            const height: number = ktx2File.getHeight();
+                            const hasAlpha: boolean = typeof ktx2File.getHasAlpha === "function" ? !!ktx2File.getHasAlpha() : true;
+                            if (!ktx2File.startTranscoding()) {
+                                throw new Error("KTX2File.startTranscoding() failed.");
+                            }
+                            const target = targetFormat || KTX2Transcoder.selectTargetFormat(hasAlpha, width, height);
+                            const dstSize: number = ktx2File.getImageTranscodedSizeInBytes(0, 0, 0, target.basisFormat);
+                            const dst = new Uint8Array(dstSize);
+                            const ok: boolean = ktx2File.transcodeImage(dst, 0, 0, 0, target.basisFormat, 0, -1, -1);
+                            if (!ok) {
+                                throw new Error("KTX2File.transcodeImage() failed for format " + target.name);
+                            }
+                            return {
+                                width,
+                                height,
+                                glInternalFormat: target.glInternalFormat,
+                                data: dst
+                            };
+                        } finally {
+                            if (typeof ktx2File.close === "function") {
+                                ktx2File.close();
+                            }
+                            if (typeof ktx2File.delete === "function") {
+                                ktx2File.delete();
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        /**
+         * Transcode a KTX2 ArrayBuffer using the registered transcoder
+         */
+        public static transcode(arrayBuffer: ArrayBuffer, targetFormat?: KTX2TargetFormat): Promise<KTX2TranscodeResult> {
+            if (!this._transcoder) {
+                return Promise.reject(new Error("No KTX2 transcoder registered. Call egret.KTX2Transcoder.useBasisTranscoder(BASIS) or egret.KTX2Transcoder.setTranscoder(...) first."));
+            }
+            return this._transcoder.transcode(arrayBuffer, targetFormat);
+        }
+
+        /**
+         * Decompress a Zstd-supercompressed KTX2 mip level
+         */
+        public static decompressZstd(data: Uint8Array, uncompressedByteLength: number): Promise<Uint8Array> {
+            if (!this._zstdDecompressor) {
+                return Promise.reject(new Error("No Zstd decompressor registered. Call egret.KTX2Transcoder.setZstdDecompressor(fn) first."));
+            }
+            return Promise.resolve(this._zstdDecompressor(data, uncompressedByteLength));
+        }
+
+        /**
+         * Convert a KTX2TranscodeResult (either GPU compressed blocks or RGBA32 fallback) into a renderable BitmapData
+         */
+        public static createBitmapDataFromResult(result: KTX2TranscodeResult, sourceBuffer?: ArrayBuffer): egret.BitmapData {
+            if (result.glInternalFormat !== 0) {
+                const bitmapData = new egret.BitmapData(sourceBuffer || result.data.buffer);
+                bitmapData.format = "ktx";
+                const compressedData = new egret.CompressedTextureData();
+                compressedData.glInternalFormat = result.glInternalFormat;
+                compressedData.width = result.width;
+                compressedData.height = result.height;
+                compressedData.byteArray = result.data;
+                compressedData.face = 0;
+                compressedData.level = 0;
+                bitmapData.$setCompressed2dTextureData([compressedData]);
+                bitmapData.width = result.width;
+                bitmapData.height = result.height;
+                return bitmapData;
+            }
+            // Uncompressed RGBA32 fallback -> render via canvas BitmapData
+            const canvas = egret.sys.createCanvas(result.width, result.height);
+            const ctx = egret.sys.getContext2d(canvas);
+            if (ctx) {
+                const imageData = ctx.createImageData(result.width, result.height);
+                imageData.data.set(result.data);
+                ctx.putImageData(imageData, 0, 0);
+            }
+            const bitmapData = new egret.BitmapData(canvas);
+            bitmapData.width = result.width;
+            bitmapData.height = result.height;
+            return bitmapData;
+        }
+    }
+
     /** !!!!!!!!inspired by Babylon.js!!!!!!!!!!!!!
      * for description see https://www.khronos.org/opengles/sdk/tools/KTX/
      * for file layout see https://www.khronos.org/opengles/sdk/tools/KTX/file_format_spec/
-     * Current families are astc, dxt, pvrtc, etc2, & etc1.
+     * Current families are astc, dxt/bc, pvrtc, etc2, & etc1. Supports KTX1 and KTX2 (raw, Zstd, BasisU).
      * @returns The extension selected.
      */
     export class KTXContainer {
@@ -104,22 +328,84 @@ namespace egret {
         public isInvalid = false;
 
         /**
-         * Creates a new KhronosTextureContainer
-         * @param arrayBuffer contents of the KTX container file
+         * Whether the parsed container is KTX2 format
+         */
+        public isKTX2 = false;
+
+        /**
+         * Vulkan VkFormat from KTX2 header (0 indicates BasisU ETC1S/UASTC)
+         */
+        public vkFormat = 0;
+
+        /**
+         * KTX2 supercompression scheme (0=None, 1=BasisLZ, 2=Zstandard)
+         */
+        public supercompressionScheme = 0;
+
+        /**
+         * True when this KTX2 requires async transcoding (BasisU) or Zstd decompression before GPU upload
+         */
+        public needsTranscode = false;
+
+        private _ktx2Levels: Array<{ byteOffset: number, byteLength: number, uncompressedByteLength: number }> = null;
+
+        /**
+         * Map Vulkan VkFormat (used in KTX2) to WebGL/OpenGL compressed internalFormat
+         */
+        private static vkFormatToGLInternalFormat(vkFormat: number): number {
+            // ASTC 4x4 .. 12x12 (UNORM: 157,159..183 -> 0x93B0..0x93BD; SRGB: 158,160..184 -> 0x93D0..0x93DD)
+            if (vkFormat >= 157 && vkFormat <= 184) {
+                const idx = (vkFormat - 157) >> 1;
+                return ((vkFormat - 157) & 1) === 0 ? (0x93B0 + idx) : (0x93D0 + idx);
+            }
+            switch (vkFormat) {
+                case 131: return 0x83F0; // BC1 RGB UNORM
+                case 132: return 0x8C4C; // BC1 RGB SRGB
+                case 133: return 0x83F1; // BC1 RGBA UNORM
+                case 134: return 0x8C4D; // BC1 RGBA SRGB
+                case 135: return 0x83F2; // BC2 UNORM
+                case 136: return 0x8C4E; // BC2 SRGB
+                case 137: return 0x83F3; // BC3 UNORM
+                case 138: return 0x8C4F; // BC3 SRGB
+                case 145: return 0x8E8C; // BC7 UNORM
+                case 146: return 0x8E8D; // BC7 SRGB
+                case 147: return 0x9274; // ETC2 RGB8 UNORM
+                case 148: return 0x9275; // ETC2 RGB8 SRGB
+                case 149: return 0x9276; // ETC2 RGB8A1 UNORM
+                case 150: return 0x9277; // ETC2 RGB8A1 SRGB
+                case 151: return 0x9278; // ETC2 RGBA8 UNORM
+                case 152: return 0x9279; // ETC2 RGBA8 SRGB
+                default: return 0;
+            }
+        }
+
+        /**
+         * Creates a new KhronosTextureContainer (supports KTX1 and KTX2)
+         * @param arrayBuffer contents of the KTX/KTX2 container file
          * @param facesExpected should be either 1 or 6, based whether a cube texture or or
          * @param threeDExpected provision for indicating that data should be a 3D texture, not implemented
          * @param textureArrayExpected provision for indicating that data should be a texture array, not implemented
          */
         constructor(/** contents of the KTX container file */public arrayBuffer: any, facesExpected: number, threeDExpected?: boolean, textureArrayExpected?: boolean) {
-            // Test that it is a ktx formatted file, based on the first 12 bytes, character representation is:
-            // '�', 'K', 'T', 'X', ' ', '1', '1', '�', '\r', '\n', '\x1A', '\n'
-            // 0xAB, 0x4B, 0x54, 0x58, 0x20, 0x31, 0x31, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A
             const identifier = new Uint8Array(this.arrayBuffer, 0, 12);
-            if (identifier[0] !== 0xAB || identifier[1] !== 0x4B || identifier[2] !== 0x54 || identifier[3] !== 0x58 || identifier[4] !== 0x20 || identifier[5] !== 0x31 ||
-                identifier[6] !== 0x31 || identifier[7] !== 0xBB || identifier[8] !== 0x0D || identifier[9] !== 0x0A || identifier[10] !== 0x1A || identifier[11] !== 0x0A) {
+            const isKTX1 =
+                identifier[0] === 0xAB && identifier[1] === 0x4B && identifier[2] === 0x54 && identifier[3] === 0x58 &&
+                identifier[4] === 0x20 && identifier[5] === 0x31 && identifier[6] === 0x31 && identifier[7] === 0xBB &&
+                identifier[8] === 0x0D && identifier[9] === 0x0A && identifier[10] === 0x1A && identifier[11] === 0x0A;
+            const isKTX2 = !isKTX1 &&
+                identifier[0] === 0xAB && identifier[1] === 0x4B && identifier[2] === 0x54 && identifier[3] === 0x58 &&
+                identifier[4] === 0x20 && identifier[5] === 0x32 && identifier[6] === 0x30 && identifier[7] === 0xBB &&
+                identifier[8] === 0x0D && identifier[9] === 0x0A && identifier[10] === 0x1A && identifier[11] === 0x0A;
+
+            if (!isKTX1 && !isKTX2) {
                 this.isInvalid = true;
-                //Logger.Error("texture missing KTX identifier");
-                console.error("texture missing KTX identifier");
+                console.error("texture missing KTX/KTX2 identifier");
+                return;
+            }
+
+            if (isKTX2) {
+                this.isKTX2 = true;
+                this._parseKTX2(facesExpected);
                 return;
             }
 
@@ -170,13 +456,111 @@ namespace egret {
             this.loadType = KTXContainer.COMPRESSED_2D;
         }
 
+        private _parseKTX2(facesExpected: number): void {
+            if (this.arrayBuffer.byteLength < 80) {
+                this.isInvalid = true;
+                console.error("KTX2 file is too small");
+                return;
+            }
+            const header = new DataView(this.arrayBuffer, 12, 68);
+            this.vkFormat = header.getUint32(0, true);
+            this.glType = 0;
+            this.glTypeSize = header.getUint32(4, true);
+            this.glFormat = 0;
+            this.pixelWidth = header.getUint32(8, true);
+            this.pixelHeight = header.getUint32(12, true);
+            this.pixelDepth = header.getUint32(16, true);
+            this.numberOfArrayElements = header.getUint32(20, true);
+            this.numberOfFaces = header.getUint32(24, true);
+            this.numberOfMipmapLevels = Math.max(1, header.getUint32(28, true));
+            this.supercompressionScheme = header.getUint32(32, true);
+
+            if (this.pixelHeight === 0 || this.pixelDepth !== 0) {
+                this.isInvalid = true;
+                console.error("only 2D KTX2 textures currently supported");
+                return;
+            }
+            if (this.numberOfArrayElements !== 0) {
+                this.isInvalid = true;
+                console.error("KTX2 texture arrays not currently supported");
+                return;
+            }
+            if (this.numberOfFaces !== facesExpected) {
+                this.isInvalid = true;
+                console.error("number of faces expected " + facesExpected + ", but found " + this.numberOfFaces);
+                return;
+            }
+
+            const levelIndexOffset = 80;
+            const levelIndexBytes = this.numberOfMipmapLevels * 24;
+            if (this.arrayBuffer.byteLength < levelIndexOffset + levelIndexBytes) {
+                this.isInvalid = true;
+                console.error("KTX2 level index truncated");
+                return;
+            }
+            const levelView = new DataView(this.arrayBuffer, levelIndexOffset, levelIndexBytes);
+            this._ktx2Levels = [];
+            for (let level = 0; level < this.numberOfMipmapLevels; level++) {
+                const base = level * 24;
+                const byteOffset = levelView.getUint32(base, true) + levelView.getUint32(base + 4, true) * 0x100000000;
+                const byteLength = levelView.getUint32(base + 8, true) + levelView.getUint32(base + 12, true) * 0x100000000;
+                const uncompressedByteLength = levelView.getUint32(base + 16, true) + levelView.getUint32(base + 20, true) * 0x100000000;
+                this._ktx2Levels.push({ byteOffset, byteLength, uncompressedByteLength });
+            }
+
+            // Basis Universal (vkFormat === 0) or BasisLZ supercompression (scheme === 1) -> requires async transcoder
+            if (this.vkFormat === 0 || this.supercompressionScheme === 1) {
+                this.glInternalFormat = 0;
+                this.needsTranscode = true;
+                this.loadType = KTXContainer.COMPRESSED_2D;
+                return;
+            }
+
+            const glInternalFormat = KTXContainer.vkFormatToGLInternalFormat(this.vkFormat);
+            if (glInternalFormat === 0) {
+                this.isInvalid = true;
+                console.error("Unsupported KTX2 vkFormat: " + this.vkFormat);
+                return;
+            }
+            this.glInternalFormat = glInternalFormat;
+
+            // Zstandard supercompression (scheme === 2) with known GPU vkFormat -> requires async Zstd decompression
+            if (this.supercompressionScheme === 2) {
+                this.needsTranscode = true;
+                this.loadType = KTXContainer.COMPRESSED_2D;
+                return;
+            }
+
+            if (this.supercompressionScheme !== 0) {
+                this.isInvalid = true;
+                console.error("Unsupported KTX2 supercompression scheme: " + this.supercompressionScheme);
+                return;
+            }
+
+            this.loadType = KTXContainer.COMPRESSED_2D;
+        }
+
         /**
-         * Uploads KTX content to a Babylon Texture.
+         * Get raw compressed bytes and expected uncompressed length for a KTX2 mip level (used for Zstd decompression)
+         */
+        public getKTX2LevelInfo(level: number = 0): { data: Uint8Array, uncompressedByteLength: number } {
+            if (!this.isKTX2 || !this._ktx2Levels || level < 0 || level >= this._ktx2Levels.length) {
+                return null;
+            }
+            const entry = this._ktx2Levels[level];
+            return {
+                data: new Uint8Array(this.arrayBuffer, entry.byteOffset, entry.byteLength),
+                uncompressedByteLength: entry.uncompressedByteLength
+            };
+        }
+
+        /**
+         * Uploads KTX content to a BitmapData.
          * It is assumed that the texture has already been created & is currently bound
          * @hidden
          */
         public uploadLevels(bitmapData: egret.BitmapData, loadMipmaps: boolean): void {
-            if (this.loadType === KTXContainer.COMPRESSED_2D) {
+            if (this.loadType === KTXContainer.COMPRESSED_2D && !this.needsTranscode) {
                 this._upload2DCompressedLevels(bitmapData, loadMipmaps);
             }
         }
@@ -184,38 +568,61 @@ namespace egret {
         private _upload2DCompressedLevels(bitmapData: egret.BitmapData, loadMipmaps: boolean): void {
             bitmapData.clearCompressedTextureData();
 
-            // initialize width & height for level 1
-            let dataOffset = KTXContainer.HEADER_LEN + this.bytesOfKeyValueData;
             let width = this.pixelWidth;
             let height = this.pixelHeight;
-
             const mipmapCount = loadMipmaps ? this.numberOfMipmapLevels : 1;
-            for (let level = 0; level < mipmapCount; level++) {
 
-                const imageSize = new Int32Array(this.arrayBuffer, dataOffset, 1)[0]; // size per face, since not supporting array cubemaps
-                dataOffset += 4; //image data starts from next multiple of 4 offset. Each face refers to same imagesize field above.
-
-                const levelData: egret.CompressedTextureData[] = [];
-                for (let face = 0; face < this.numberOfFaces; face++) {
-
-                    const byteArray = new Uint8Array(this.arrayBuffer, dataOffset, imageSize);
-
-                    const compressedData = new egret.CompressedTextureData;
-                    compressedData.glInternalFormat = this.glInternalFormat;
-                    compressedData.width = width;
-                    compressedData.height = height;
-                    compressedData.byteArray = byteArray;
-                    compressedData.face = face;
-                    compressedData.level = level;
-                    levelData.push(compressedData);
-
-                    dataOffset += imageSize; // add size of the image for the next face/mipmap
-                    dataOffset += 3 - ((imageSize + 3) % 4); // add padding for odd sized image
+            if (this.isKTX2 && this._ktx2Levels) {
+                for (let level = 0; level < mipmapCount; level++) {
+                    const entry = this._ktx2Levels[level];
+                    const faceSize = Math.floor(entry.byteLength / this.numberOfFaces);
+                    const levelData: egret.CompressedTextureData[] = [];
+                    for (let face = 0; face < this.numberOfFaces; face++) {
+                        const byteArray = new Uint8Array(this.arrayBuffer, entry.byteOffset + face * faceSize, faceSize);
+                        const compressedData = new egret.CompressedTextureData;
+                        compressedData.glInternalFormat = this.glInternalFormat;
+                        compressedData.width = width;
+                        compressedData.height = height;
+                        compressedData.byteArray = byteArray;
+                        compressedData.face = face;
+                        compressedData.level = level;
+                        levelData.push(compressedData);
+                    }
+                    bitmapData.$setCompressed2dTextureData(levelData);
+                    width = Math.max(1.0, width * 0.5);
+                    height = Math.max(1.0, height * 0.5);
                 }
-                bitmapData.$setCompressed2dTextureData(levelData);
+            } else {
+                // initialize width & height for level 1
+                let dataOffset = KTXContainer.HEADER_LEN + this.bytesOfKeyValueData;
 
-                width = Math.max(1.0, width * 0.5);
-                height = Math.max(1.0, height * 0.5);
+                for (let level = 0; level < mipmapCount; level++) {
+
+                    const imageSize = new Int32Array(this.arrayBuffer, dataOffset, 1)[0]; // size per face, since not supporting array cubemaps
+                    dataOffset += 4; //image data starts from next multiple of 4 offset. Each face refers to same imagesize field above.
+
+                    const levelData: egret.CompressedTextureData[] = [];
+                    for (let face = 0; face < this.numberOfFaces; face++) {
+
+                        const byteArray = new Uint8Array(this.arrayBuffer, dataOffset, imageSize);
+
+                        const compressedData = new egret.CompressedTextureData;
+                        compressedData.glInternalFormat = this.glInternalFormat;
+                        compressedData.width = width;
+                        compressedData.height = height;
+                        compressedData.byteArray = byteArray;
+                        compressedData.face = face;
+                        compressedData.level = level;
+                        levelData.push(compressedData);
+
+                        dataOffset += imageSize; // add size of the image for the next face/mipmap
+                        dataOffset += 3 - ((imageSize + 3) % 4); // add padding for odd sized image
+                    }
+                    bitmapData.$setCompressed2dTextureData(levelData);
+
+                    width = Math.max(1.0, width * 0.5);
+                    height = Math.max(1.0, height * 0.5);
+                }
             }
             const compressed2d = bitmapData.getCompressed2dTextureData();
             if (compressed2d) {
@@ -226,4 +633,3 @@ namespace egret {
     }
 
 }
-
